@@ -9,6 +9,7 @@ Provides enterprise-grade domain validation, including:
 5. Protection against Sinkhole IPs, Wildcard DNS, and Loopback/SSRF targets.
 """
 
+import os
 import re
 import socket
 import ipaddress
@@ -152,8 +153,8 @@ def validate_domain_syntax(domain: str) -> None:
             f"امتداد النطاق '{tld}' غير صالح. يرجى استخدام امتداد دولي معتمد (مثل .com, .ye, .org, .net)."
         )
 
-    # Reject blocked local/pseudo TLDs
-    if tld in BLOCKED_PSEUDO_TLDS:
+# Reject blocked local/pseudo TLDs unless explicitly allowlisted for an authorized local lab
+    if tld in BLOCKED_PSEUDO_TLDS and not is_authorized_local_target(domain):
         raise TargetValidationError(
             f"الامتداد '.{tld}' هو نطاق محلي/داخلي خاص، ولا يمكن فحصه عبر المنظومة السحابية."
         )
@@ -174,6 +175,14 @@ def resolve_and_validate_dns(
     - Loopback and local network addresses (127.0.0.1, ::1) to prevent SSRF.
     - Private addresses (RFC 1918) unless explicitly permitted.
     """
+    if is_authorized_local_target(domain):
+        try:
+            infos = socket.getaddrinfo(domain, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            ips = [entry[4][0] for entry in infos if entry[4][0] not in CLOUD_METADATA_IPS]
+            return list(dict.fromkeys(ips)) or [domain]
+        except Exception:
+            return [domain]
+
     def _do_resolve():
         return socket.getaddrinfo(
             domain,
@@ -329,6 +338,44 @@ CLOUD_METADATA_IPS: Set[str] = {
     "100.100.100.200",   # Alibaba Cloud instance metadata
 }
 
+_UNSAFE_HOST_CHARS_RE = re.compile(r"[\s;&|`$<>'\"\\]")
+
+
+def _normalize_host_token(raw: str) -> str:
+    h = str(raw or "").strip().lower()
+    if not h or _UNSAFE_HOST_CHARS_RE.search(h):
+        return ""
+    if "://" in h:
+        h = h.split("://", 1)[1]
+    h = h.split("/", 1)[0].split(":", 1)[0].strip("[]").rstrip(".")
+    return h
+
+
+def _get_authorized_local_targets() -> Set[str]:
+    """
+    Opt-in local test lab allowlist controlled ONLY by env `YEMENSCAN_AUTHORIZED_LOCAL_TARGETS`
+    (comma-separated hostnames/IPs). Empty by default so production SSRF blocks stay 100% intact.
+    Cloud metadata IPs are unconditionally forbidden even if placed in the env var.
+    """
+    raw = os.getenv("YEMENSCAN_AUTHORIZED_LOCAL_TARGETS", "").strip()
+    if not raw:
+        return set()
+    allowed: Set[str] = set()
+    for token in raw.split(","):
+        norm = _normalize_host_token(token)
+        if not norm or norm in CLOUD_METADATA_IPS or norm in SINKHOLE_IPS:
+            continue
+        allowed.add(norm)
+    return allowed
+
+
+def is_authorized_local_target(host_or_url: str) -> bool:
+    """Returns True ONLY if host_or_url matches an explicit `YEMENSCAN_AUTHORIZED_LOCAL_TARGETS` entry."""
+    norm = _normalize_host_token(host_or_url)
+    if not norm or norm in CLOUD_METADATA_IPS or norm in SINKHOLE_IPS:
+        return False
+    return norm in _get_authorized_local_targets()
+
 
 def is_safe_ip_address(ip_str: str, allow_private: bool = False) -> bool:
     """
@@ -382,6 +429,9 @@ def is_safe_host_or_ip(
 
     if not clean_h:
         return False, "Host extracted is empty"
+
+    if is_authorized_local_target(clean_h):
+        return True, ""
 
     # Blocked pseudo TLDs & non-routable local domains
     if clean_h in BLOCKED_PSEUDO_TLDS or any(clean_h.endswith(f".{tld}") for tld in BLOCKED_PSEUDO_TLDS):
@@ -469,7 +519,7 @@ def validate_standalone_target(tool_name: str, target: Any) -> Any:
             raise TargetValidationError("أداة Subfinder تقبل أسماء النطاقات فقط ولا تقبل عناوين IP.", status_code=400)
         except ValueError:
             pass
-        if any(dom.endswith(f".{p}") or dom == p for p in BLOCKED_PSEUDO_TLDS):
+        if any(dom.endswith(f".{p}") or dom == p for p in BLOCKED_PSEUDO_TLDS) and not is_authorized_local_target(dom):
             raise TargetValidationError(f"النطاق '{dom}' غير مصرح به (نطاق داخلي أو محلي).", status_code=400)
         return dom
 

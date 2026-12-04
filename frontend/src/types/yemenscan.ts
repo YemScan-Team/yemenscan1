@@ -127,18 +127,45 @@ export interface EndpointsResponse {
 export interface VulnerabilityItem {
   id: string;
   title: string;
-  severity: SeverityLevel | string;
-  source?: string;
-  category?: string;
+  severity: SeverityLevel | string | null;
+  source?: string | null;
+  category?: string | null;
   url: string;
-  description?: string;
-  remediation?: string;
-  evidence?: string;
+  description?: string | null;
+  remediation?: string | null;
+  evidence?: string | null;
   cve_id?: string | null;
+  cve_ids?: string[] | null;
   cwe_id?: string | null;
+  cwe_ids?: string[] | null;
   cvss_score?: number | null;
   cvss_vector?: string | null;
+  cvss_version?: string | null;
+  cvss_source?: string | null;
+  cvss_severity?: string | null;
+  cvss_status?: string | null;
+  has_source_divergence?: boolean | null;
+  has_internal_conflict?: boolean | null;
+  scanner_severity?: string | null;
+  effective_severity?: string | null;
+  severity_source?: string | null;
   owasp_category?: string | null;
+  owasp_2025_categories?: string[] | null;
+  owasp_2021_categories?: string[] | null;
+  owasp_api_category?: string | null;
+  owasp_api_2023_categories?: string[] | null;
+  owasp_mapping_source?: string | null;
+  is_cisa_kev?: boolean | null;
+  kev_date_added?: string | null;
+  kev_due_date?: string | null;
+  kev_ransomware_use?: string | null;
+  kev_status?: string | null;
+  epss_score?: number | null;
+  epss_percentile?: number | null;
+  epss_date?: string | null;
+  epss_status?: string | null;
+  enrichment_status?: string | null;
+  finding_category?: string | null;
   discovered_at?: string | null;
   raw_output?: Record<string, any>;
 }
@@ -147,6 +174,10 @@ export interface VulnerabilitiesResponse {
   status: 'success' | 'error';
   scan_id: string;
   total_vulnerabilities_found: number;
+  vulnerability_count?: number;
+  technology_detection_count?: number;
+  informational_count?: number;
+  total_observations?: number;
   vulnerabilities: VulnerabilityItem[];
   data?: VulnerabilityItem[];
 }
@@ -158,4 +189,12 @@ export interface AIReportResponse {
   model_used: string;
   cached: boolean;
   ai_report_markdown: string;
+  reference_fidelity_audit?: {
+    status: string;
+    checked_findings?: number;
+    unrecognized_cves?: string[];
+    unrecognized_cwes?: string[];
+    unmatched_cvss_scores?: string[];
+    disallowed_priority_labels?: string[];
+  };
 }

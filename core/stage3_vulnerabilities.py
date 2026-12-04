@@ -1530,9 +1530,12 @@ def parse_wapiti_json_output(
         return [], {"raw_count": 0, "finding_count": 0}
 
     vulns_dict = data.get("vulnerabilities", {})
+    classifications_dict = data.get("classifications", {}) if isinstance(data.get("classifications"), dict) else {}
     for vuln_category, occurrences in vulns_dict.items():
         if not isinstance(occurrences, list):
             continue
+        cat_classif = classifications_dict.get(vuln_category)
+        cat_refs = cat_classif.get("ref") if isinstance(cat_classif, dict) else None
         for occ in occurrences:
             raw_items_count += 1
             path = occ.get("path") or ""
@@ -1542,6 +1545,9 @@ def parse_wapiti_json_output(
             http_req = occ.get("http_request") or ""
             curl_cmd = occ.get("curl_command") or ""
             level = occ.get("level", 2)
+            wapiti_module = str(occ.get("module") or "").strip() or None
+            raw_wstg = occ.get("wstg")
+            wapiti_wstg = [str(w).strip() for w in raw_wstg if str(w).strip()] if isinstance(raw_wstg, list) else []
 
             # Layer 2: Evidence-Aware Normalization — preserve raw HTTP response context
             detail_obj = occ.get("detail") if isinstance(occ.get("detail"), dict) else {}
@@ -1599,6 +1605,31 @@ def parse_wapiti_json_output(
                 owasp_cat = "OWASP A03:2021-Injection"
                 title = "LDAP Injection"
                 remediation = "Use parameterized LDAP queries or escape filter characters before constructing search filters."
+            elif "command" in cat_low or "exec" in cat_low:
+                cov_family = "command_execution"
+                owasp_cat = "OWASP A03:2021-Injection"
+                title = "OS Command Execution"
+                remediation = "Avoid invoking OS shells directly; use parameterized APIs and strict argument allowlists."
+            elif "xxe" in cat_low or "xml external" in cat_low:
+                cov_family = "xxe_injection"
+                owasp_cat = "OWASP A05:2021-Security Misconfiguration"
+                title = "XML External Entity (XXE) Injection"
+                remediation = "Disable DTD and external entity resolution in XML parsers."
+            elif "ssti" in cat_low or "template" in cat_low:
+                cov_family = "template_injection"
+                owasp_cat = "OWASP A03:2021-Injection"
+                title = "Server-Side Template Injection (SSTI)"
+                remediation = "Never pass untrusted user input directly into template expressions; run template engines sandboxed."
+            elif "backup" in cat_low:
+                cov_family = "backup_file_discovery"
+                owasp_cat = "OWASP A05:2021-Security Misconfiguration"
+                title = "Exposed Backup File"
+                remediation = "Remove temporary and backup files from publicly accessible web directories."
+            elif "htaccess" in cat_low:
+                cov_family = "htaccess_bypass"
+                owasp_cat = "OWASP A01:2021-Broken Access Control"
+                title = "Htaccess Access Control Bypass"
+                remediation = "Enforce authorization rules across all HTTP methods rather than relying on <Limit> directives."
             elif "csrf" in cat_low or "cross site request forgery" in cat_low:
                 cov_family = "csrf"
                 owasp_cat = "OWASP A01:2021-Broken Access Control"
@@ -1674,13 +1705,55 @@ def parse_wapiti_json_output(
 
             target_url = f"{target_origin.rstrip('/')}/{path.lstrip('/')}" if path else target_origin
 
+            from core.cwe_owasp_kb import (
+                assess_api_context,
+                match_wapiti_official_cwe,
+                resolve_owasp_for_cwes,
+            )
+            occ_refs = occ.get("references") or cat_refs
+            wapiti_cwe_match = match_wapiti_official_cwe(
+                vuln_category=vuln_category,
+                module_name=wapiti_module,
+                raw_references=occ_refs,
+            )
+            wap_cwe_ids = list(wapiti_cwe_match.get("cwe_ids") or []) if wapiti_cwe_match else []
+            wap_cwe_id = wap_cwe_ids[0] if wap_cwe_ids else None
+            wap_cwe_review_notes = list(wapiti_cwe_match.get("cwe_review_notes") or []) if wapiti_cwe_match else []
+            api_ctx_info = assess_api_context(
+                url=target_url,
+                tags=["wapiti", cov_family, "dast"],
+                source_rule=vuln_category,
+                source="wapiti",
+            )
+            is_api_ctx = api_ctx_info["is_verified_api_context"]
+            ow_resolved = resolve_owasp_for_cwes(wap_cwe_ids, is_api_context=is_api_ctx)
+
             findings.append({
                 "finding_id": finding_id,
                 "id": f"WAP-{cov_family.upper()[:8]}-{finding_id[:4].upper()}",
                 "title": title,
                 "severity": severity,
+                "scanner_severity": severity,
                 "source_severity": severity,
-                "category": owasp_cat,
+                "category": ow_resolved["owasp_primary"],
+                "owasp_category": ow_resolved["owasp_primary"],
+                "owasp_2025_categories": ow_resolved["owasp_2025_categories"],
+                "owasp_2021_categories": ow_resolved["owasp_2021_categories"],
+                "owasp_api_category": ow_resolved["owasp_api_2023"],
+                "owasp_api_2023_categories": ow_resolved["owasp_api_2023_categories"],
+                "owasp_mappings_detail": ow_resolved["owasp_mappings_detail"],
+                "owasp_mapping_version": ow_resolved["owasp_mapping_version"],
+                "owasp_mapping_source": ow_resolved["owasp_mapping_source"],
+                "owasp_status": ow_resolved["owasp_status"],
+                "is_api_context": is_api_ctx,
+                "api_context_basis": api_ctx_info["context_basis"],
+                "api_heuristic_hint_only": api_ctx_info["heuristic_hint_only"],
+                "cwe_id": wap_cwe_id,
+                "cwe_ids": wap_cwe_ids,
+                "cwe_review_notes": wap_cwe_review_notes,
+                "wapiti_module": wapiti_module,
+                "wapiti_wstg": wapiti_wstg,
+                "wapiti_references": occ_refs,
                 "coverage_family": cov_family,
                 "target": target_origin,
                 "url": target_url,
@@ -1697,6 +1770,8 @@ def parse_wapiti_json_output(
                     "method": method,
                     "path": path,
                     "parameter": param,
+                    "module": wapiti_module,
+                    "wstg": wapiti_wstg,
                     "http_request": http_req,
                     "curl_command": curl_cmd,
                     "info": info,
@@ -1711,6 +1786,8 @@ def parse_wapiti_json_output(
                     "method": method,
                     "path": path,
                     "parameter": param,
+                    "module": wapiti_module,
+                    "wstg": wapiti_wstg,
                     "http_request": http_req,
                     "curl_command": curl_cmd,
                     "info": info
@@ -2788,85 +2865,140 @@ def unify_and_save_vulnerabilities(
     # Security Normalization & Reference Standards Enrichment (CVE, CWE, CVSS, OWASP)
     # --------------------------------------------------------------------------
     from core.vuln_normalizer import normalize_vulnerability
+    enrich_db = None
+    try:
+        from database import SessionLocal
+        from sqlalchemy import inspect as sa_inspect
+        cand_db = SessionLocal()
+        if sa_inspect(cand_db.get_bind()).has_table("vulnerability_catalog"):
+            enrich_db = cand_db
+        else:
+            cand_db.close()
+    except Exception:
+        enrich_db = None
+
     all_vulns: List[Dict[str, Any]] = []
-    for v in all_vulns_raw:
-        norm = normalize_vulnerability(v)
-        enriched_item = dict(v)
+    try:
+        for v in all_vulns_raw:
+            norm = normalize_vulnerability(v, db=enrich_db)
+            enriched_item = dict(v)
 
-        u = v.get("url", "")
-        p_u = urlparse(u)
-        v_netloc = (p_u.netloc or "").lower()
-        v_path = p_u.path or "/"
-        v_origin = normalize_target_origin(u) or f"{p_u.scheme or 'http'}://{v_netloc}"
+            u = v.get("url", "")
+            p_u = urlparse(u)
+            v_netloc = (p_u.netloc or "").lower()
+            v_path = p_u.path or "/"
+            v_origin = normalize_target_origin(u) or f"{p_u.scheme or 'http'}://{v_netloc}"
 
-        # Determine coverage family
-        cov_family = v.get("coverage_family")
-        if not cov_family:
-            fid_low = str(v.get("id", "")).lower()
-            if fid_low.startswith("cve-") or fid_low.startswith("cnvd-"):
-                cov_family = "known_cve_signature"
-            elif "csrf" in fid_low:
-                cov_family = "csrf"
-            elif "redirect" in fid_low:
-                cov_family = "open_redirect"
-            elif "env" in fid_low or "config" in fid_low:
-                cov_family = "exposed_configuration"
-            elif "panel" in fid_low:
-                cov_family = "exposed_panels"
-            elif "backup" in fid_low:
-                cov_family = "backup_file_discovery"
-            elif "cookie" in fid_low:
-                cov_family = "cookie_security"
-            elif "password" in fid_low or "unsecure" in fid_low:
-                cov_family = "cleartext_password_submission"
-            elif "csp" in fid_low:
-                cov_family = "csp_posture"
-            elif "header" in fid_low or "hsts" in fid_low:
-                cov_family = "web_headers"
-            elif "tech" in fid_low or "version" in fid_low:
-                cov_family = "technology_version_check"
-            elif any(cat in fid_low for cat in ["cves", "vulnerabilities"]):
-                cov_family = "product_specific_vulnerability"
-            else:
-                cov_family = "safe_signature_based_checks"
+            # Determine coverage family
+            cov_family = v.get("coverage_family")
+            if not cov_family:
+                fid_low = str(v.get("id", "")).lower()
+                if fid_low.startswith("cve-") or fid_low.startswith("cnvd-"):
+                    cov_family = "known_cve_signature"
+                elif "csrf" in fid_low:
+                    cov_family = "csrf"
+                elif "redirect" in fid_low:
+                    cov_family = "open_redirect"
+                elif "env" in fid_low or "config" in fid_low:
+                    cov_family = "exposed_configuration"
+                elif "panel" in fid_low:
+                    cov_family = "exposed_panels"
+                elif "backup" in fid_low:
+                    cov_family = "backup_file_discovery"
+                elif "cookie" in fid_low:
+                    cov_family = "cookie_security"
+                elif "password" in fid_low or "unsecure" in fid_low:
+                    cov_family = "cleartext_password_submission"
+                elif "csp" in fid_low:
+                    cov_family = "csp_posture"
+                elif "header" in fid_low or "hsts" in fid_low:
+                    cov_family = "web_headers"
+                elif "tech" in fid_low or "version" in fid_low:
+                    cov_family = "technology_version_check"
+                elif any(cat in fid_low for cat in ["cves", "vulnerabilities"]):
+                    cov_family = "product_specific_vulnerability"
+                else:
+                    cov_family = "safe_signature_based_checks"
 
-        # Deterministic finding_id
-        f_id = v.get("finding_id")
-        if not f_id:
-            seed = f"{v_origin}:{cov_family}:{v_path}::{v.get('id', '')}"
-            f_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+            # Deterministic finding_id
+            f_id = v.get("finding_id")
+            if not f_id:
+                seed = f"{v_origin}:{cov_family}:{v_path}::{v.get('id', '')}"
+                f_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
-        enriched_item.update({
-            "finding_id": f_id,
-            "target": v.get("target") or v_origin,
-            "coverage_family": cov_family,
-            "sources": v.get("sources", ["nuclei"]),
-            "source_severity": v.get("source_severity", v.get("severity", "INFO")),
-            "source_rule": v.get("source_rule", v.get("id")),
-            "source_evidence": v.get("source_evidence", v.get("evidence", [])),
-            "tool_sources": v.get("tool_sources", {}),
-            "cve_id": norm.get("cve_id"),
-            "cwe_id": norm.get("cwe_id"),
-            "cvss_score": norm.get("cvss_score"),
-            "cvss_vector": norm.get("cvss_vector"),
-            "severity": norm.get("severity", v.get("severity", "INFO")).upper(),
-            "owasp_category": norm.get("owasp_category") or v.get("category"),
-            "owasp_api_category": norm.get("owasp_api_category"),
-            "standard_remediation": norm.get("standard_remediation") or v.get("remediation"),
-            "is_cisa_kev": norm.get("is_cisa_kev", False),
-            "epss_score": norm.get("epss_score"),
-            "fingerprint": norm.get("fingerprint"),
-        })
-        all_vulns.append(enriched_item)
+            enriched_item.update({
+                "finding_id": f_id,
+                "target": v.get("target") or v_origin,
+                "coverage_family": cov_family,
+                "sources": v.get("sources", ["nuclei"]),
+                "scanner_severity": norm.get("scanner_severity"),
+                "source_severity": norm.get("scanner_severity"),
+                "cvss_severity": norm.get("cvss_severity"),
+                "effective_severity": norm.get("effective_severity"),
+                "severity": norm.get("effective_severity", "UNKNOWN"),
+                "severity_source": norm.get("severity_source"),
+                "is_api_context": norm.get("is_api_context", False),
+                "source_rule": v.get("source_rule", v.get("id")),
+                "source_evidence": v.get("source_evidence", v.get("evidence", [])),
+                "tool_sources": v.get("tool_sources", {}),
+                "cve_id": norm.get("cve_id"),
+                "cve_ids": norm.get("cve_ids") or ([norm["cve_id"]] if norm.get("cve_id") else []),
+                "cwe_id": norm.get("cwe_id"),
+                "cwe_ids": norm.get("cwe_ids") or ([norm["cwe_id"]] if norm.get("cwe_id") else []),
+                "cwe_status": norm.get("cwe_status"),
+                "nvd_cwe_placeholders": norm.get("nvd_cwe_placeholders") or [],
+                "cvss_score": norm.get("cvss_score"),
+                "cvss_vector": norm.get("cvss_vector"),
+                "cvss_version": norm.get("cvss_version"),
+                "cvss_source": norm.get("cvss_source"),
+                "cvss_source_type": norm.get("cvss_source_type"),
+                "cvss_status": norm.get("cvss_status"),
+                "cvss_assessments": norm.get("cvss_assessments") or [],
+                "scanner_cvss_score": norm.get("scanner_cvss_score"),
+                "scanner_cvss_vector": norm.get("scanner_cvss_vector"),
+                "scanner_epss_score": norm.get("scanner_epss_score"),
+                "scanner_epss_percentile": norm.get("scanner_epss_percentile"),
+                "owasp_category": norm.get("owasp_category"),
+                "owasp_2025_categories": norm.get("owasp_2025_categories") or [],
+                "owasp_2021_categories": norm.get("owasp_2021_categories") or [],
+                "owasp_api_category": norm.get("owasp_api_category"),
+                "owasp_api_2023_categories": norm.get("owasp_api_2023_categories") or [],
+                "owasp_mapping_version": norm.get("owasp_mapping_version"),
+                "owasp_mapping_source": norm.get("owasp_mapping_source"),
+                "owasp_status": norm.get("owasp_status"),
+                "standard_remediation": norm.get("standard_remediation") or v.get("remediation"),
+                "is_cisa_kev": norm.get("is_cisa_kev"),
+                "kev_status": norm.get("kev_status"),
+                "cisa_kev_date_added": norm.get("cisa_kev_date_added"),
+                "cisa_kev_due_date": norm.get("cisa_kev_due_date"),
+                "cisa_ransomware_use": norm.get("cisa_ransomware_use"),
+                "epss_score": norm.get("epss_score"),
+                "epss_percentile": norm.get("epss_percentile"),
+                "epss_date": norm.get("epss_date"),
+                "epss_status": norm.get("epss_status"),
+                "enrichment_status": norm.get("enrichment_status"),
+                "enrichment_source": norm.get("enrichment_source"),
+                "enrichment_snapshot_type": "initial_local_normalization",
+                "fingerprint": norm.get("fingerprint"),
+            })
+            all_vulns.append(enriched_item)
+    finally:
+        if enrich_db is not None:
+            try:
+                enrich_db.close()
+            except Exception:
+                pass
 
-    # Sort strictly by calibrated severity: CRITICAL -> HIGH -> MEDIUM -> LOW -> INFO
-    sort_rank = {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4, "INFO": 5}
-    all_vulns.sort(key=lambda x: sort_rank.get(x.get("severity", "INFO").upper(), 6))
-    
+    # Sort strictly by effective severity: CRITICAL -> HIGH -> MEDIUM -> LOW -> NONE -> INFORMATIONAL -> UNKNOWN
+    sort_rank = {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4, "NONE": 5, "INFORMATIONAL": 6, "INFO": 6, "UNKNOWN": 7}
+    all_vulns.sort(key=lambda x: sort_rank.get(str(x.get("effective_severity") or x.get("severity") or "UNKNOWN").upper(), 8))
+
     severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for v in all_vulns:
-        s = v.get("severity", "info").lower()
-        if s in severity_counts:
+        s = str(v.get("effective_severity") or v.get("severity") or "info").lower()
+        if s in ("informational", "none", "unknown"):
+            severity_counts["info"] += 1
+        elif s in severity_counts:
             severity_counts[s] += 1
             
     unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")

@@ -133,31 +133,37 @@ class TestDeepScanProfile(unittest.TestCase):
 
             fam_map = {f["coverage_family"]: f for f in findings}
 
-            # Check SQLi
+            # Check SQLi (OWASP 2025 primary + OWASP 2021 historical preserved)
             self.assertIn("sql_injection", fam_map)
-            self.assertEqual(fam_map["sql_injection"]["category"], "OWASP A03:2021-Injection")
+            self.assertEqual(fam_map["sql_injection"]["category"], "A05:2025-Injection")
+            self.assertIn("A03:2021-Injection", fam_map["sql_injection"]["owasp_2021_categories"])
             self.assertEqual(fam_map["sql_injection"]["severity"], "CRITICAL")
 
             # Check XSS
             self.assertIn("cross_site_scripting", fam_map)
-            self.assertEqual(fam_map["cross_site_scripting"]["category"], "OWASP A03:2021-Injection")
+            self.assertEqual(fam_map["cross_site_scripting"]["category"], "A05:2025-Injection")
+            self.assertIn("A03:2021-Injection", fam_map["cross_site_scripting"]["owasp_2021_categories"])
             self.assertEqual(fam_map["cross_site_scripting"]["severity"], "HIGH")
 
-            # Check File Handling (Path Traversal)
+            # Check File Handling (Path Traversal -> CWE-22)
             self.assertIn("file_inclusion", fam_map)
-            self.assertEqual(fam_map["file_inclusion"]["category"], "OWASP A01:2021-Broken Access Control")
+            self.assertEqual(fam_map["file_inclusion"]["category"], "A01:2025-Broken Access Control")
+            self.assertIn("A01:2021-Broken Access Control", fam_map["file_inclusion"]["owasp_2021_categories"])
 
-            # Check SSRF
+            # Check SSRF (CWE-918: A01:2025 primary, A10:2021 historical)
             self.assertIn("server_side_request_forgery", fam_map)
-            self.assertEqual(fam_map["server_side_request_forgery"]["category"], "OWASP A10:2021-Server-Side Request Forgery (SSRF)")
+            self.assertEqual(fam_map["server_side_request_forgery"]["category"], "A01:2025-Broken Access Control")
+            self.assertIn("A10:2021-Server-Side Request Forgery (SSRF)", fam_map["server_side_request_forgery"]["owasp_2021_categories"])
 
             # Check CRLF
             self.assertIn("crlf_injection", fam_map)
-            self.assertEqual(fam_map["crlf_injection"]["category"], "OWASP A03:2021-Injection")
+            self.assertEqual(fam_map["crlf_injection"]["category"], "A05:2025-Injection")
+            self.assertIn("A03:2021-Injection", fam_map["crlf_injection"]["owasp_2021_categories"])
 
             # Check LDAP
             self.assertIn("ldap_injection", fam_map)
-            self.assertEqual(fam_map["ldap_injection"]["category"], "OWASP A03:2021-Injection")
+            self.assertEqual(fam_map["ldap_injection"]["category"], "A05:2025-Injection")
+            self.assertIn("A03:2021-Injection", fam_map["ldap_injection"]["owasp_2021_categories"])
         finally:
             if os.path.exists(tf_path):
                 os.remove(tf_path)

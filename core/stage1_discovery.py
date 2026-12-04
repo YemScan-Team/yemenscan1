@@ -436,6 +436,21 @@ def run_naabu(
         "-o", "/data/naabu_raw.jsonl"
     ]
 
+    from core.target_validator import is_authorized_local_target
+    if any(is_authorized_local_target(t) for t in valid_targets):
+        local_ns = "127.0.0.11"
+        try:
+            if os.path.exists("/etc/resolv.conf"):
+                with open("/etc/resolv.conf", "r", encoding="utf-8", errors="ignore") as rf:
+                    for line in rf:
+                        parts = line.strip().split()
+                        if len(parts) >= 2 and parts[0] == "nameserver":
+                            local_ns = parts[1]
+                            break
+        except Exception:
+            pass
+        args.extend(["-r", local_ns])
+
     ok, output = run_docker_tool(
         image="projectdiscovery/naabu:v2.6.1",
         args=args,

@@ -516,14 +516,16 @@ export const Dashboard: React.FC = () => {
   const filteredVulnerabilities = useMemo(() => {
     const q = vulnSearch.toLowerCase().trim();
     return vulnerabilities.filter(v => {
-      const matchSeverity = vulnSeverityFilter === 'ALL' || v.severity.toUpperCase() === vulnSeverityFilter;
+      const effSev = String(v.effective_severity || v.severity || 'INFO').toUpperCase();
+      const matchSeverity = vulnSeverityFilter === 'ALL' || effSev === vulnSeverityFilter;
       const matchQuery =
         !q ||
-        v.title.toLowerCase().includes(q) ||
-        v.url.toLowerCase().includes(q) ||
+        (v.title && v.title.toLowerCase().includes(q)) ||
+        (v.url && v.url.toLowerCase().includes(q)) ||
         (v.cve_id && v.cve_id.toLowerCase().includes(q)) ||
         (v.cwe_id && v.cwe_id.toLowerCase().includes(q)) ||
-        (v.owasp_category && v.owasp_category.toLowerCase().includes(q));
+        (v.owasp_category && v.owasp_category.toLowerCase().includes(q)) ||
+        (v.owasp_api_category && v.owasp_api_category.toLowerCase().includes(q));
       return matchSeverity && matchQuery;
     });
   }, [vulnerabilities, vulnSeverityFilter, vulnSearch]);
@@ -535,11 +537,11 @@ export const Dashboard: React.FC = () => {
     api_endpoints_count: apiEndpoints.length,
     vulnerabilities_count: vulnerabilities.length,
     vuln_by_severity: {
-      critical: vulnerabilities.filter(v => v.severity.toUpperCase() === 'CRITICAL').length,
-      high: vulnerabilities.filter(v => v.severity.toUpperCase() === 'HIGH').length,
-      medium: vulnerabilities.filter(v => v.severity.toUpperCase() === 'MEDIUM').length,
-      low: vulnerabilities.filter(v => v.severity.toUpperCase() === 'LOW').length,
-      info: vulnerabilities.filter(v => v.severity.toUpperCase() === 'INFO').length,
+      critical: vulnerabilities.filter(v => String(v.effective_severity || v.severity || '').toUpperCase() === 'CRITICAL').length,
+      high: vulnerabilities.filter(v => String(v.effective_severity || v.severity || '').toUpperCase() === 'HIGH').length,
+      medium: vulnerabilities.filter(v => String(v.effective_severity || v.severity || '').toUpperCase() === 'MEDIUM').length,
+      low: vulnerabilities.filter(v => String(v.effective_severity || v.severity || '').toUpperCase() === 'LOW').length,
+      info: vulnerabilities.filter(v => String(v.effective_severity || v.severity || 'INFO').toUpperCase() === 'INFO').length,
     }
   };
 
@@ -948,7 +950,7 @@ export const Dashboard: React.FC = () => {
                 </div>
               ) : (
                 filteredVulnerabilities.map((vuln, idx) => {
-                  const sev = vuln.severity.toUpperCase() as SeverityLevel;
+                  const sev = String(vuln.effective_severity || vuln.severity || 'INFO').toUpperCase() as SeverityLevel;
                   const isExpanded = expandedVulnId === (vuln.id || String(idx));
                   const sevColor =
                     sev === 'CRITICAL' ? 'border-rose-500/50 bg-rose-950/10' :
@@ -956,7 +958,8 @@ export const Dashboard: React.FC = () => {
                     sev === 'MEDIUM' ? 'border-amber-500/50 bg-amber-950/10' :
                     'border-cyan-500/50 bg-cyan-950/10';
 
-                  const cvssVal = vuln.cvss_score != null ? Number(vuln.cvss_score) : null;
+                  const rawCvss = vuln.cvss_score != null ? Number(vuln.cvss_score) : null;
+                  const cvssVal = rawCvss !== null && !Number.isNaN(rawCvss) ? rawCvss : null;
                   const cvssBadgeClass =
                     cvssVal === null ? 'bg-slate-800/80 text-slate-400 border-slate-700' :
                     cvssVal >= 9.0 ? 'bg-rose-950/80 text-rose-300 border-rose-700 font-black' :
@@ -964,6 +967,19 @@ export const Dashboard: React.FC = () => {
                     cvssVal >= 4.0 ? 'bg-amber-950/80 text-amber-300 border-amber-700 font-semibold' :
                     cvssVal > 0 ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700 font-medium' :
                     'bg-slate-800/80 text-slate-400 border-slate-700';
+
+                  const cvssMissingLabel =
+                    vuln.cvss_status === 'PENDING' ? 'CVSS قيد الإثراء' :
+                    vuln.cvss_status === 'NOT_APPLICABLE' ? 'CVSS غير منطبق' :
+                    'CVSS غير متوفر';
+                  const cvssVerLabel = vuln.cvss_version ? `v${vuln.cvss_version} ` : '';
+                  const epssNum = vuln.epss_score != null ? Number(vuln.epss_score) : null;
+                  const epssVal = epssNum !== null && !Number.isNaN(epssNum) ? epssNum : null;
+                  const primaryOwasp =
+                    vuln.owasp_category ||
+                    (Array.isArray(vuln.owasp_2025_categories) && vuln.owasp_2025_categories[0]) ||
+                    (Array.isArray(vuln.owasp_2021_categories) && vuln.owasp_2021_categories[0]) ||
+                    null;
 
                   return (
                     <div
@@ -976,6 +992,11 @@ export const Dashboard: React.FC = () => {
                             {sev}
                           </span>
                           <h4 className="font-bold text-sm md:text-base text-white">{vuln.title}</h4>
+                          {vuln.finding_category === 'technology_detection' && (
+                            <span className="px-2 py-0.5 rounded bg-sky-950/70 text-sky-300 text-xs border border-sky-800/60">
+                              بصمة تقنية
+                            </span>
+                          )}
                           {vuln.cve_id && (
                             <span dir="ltr" className="px-2 py-0.5 rounded bg-slate-800 font-mono text-xs text-cyan-400 border border-slate-700">
                               {vuln.cve_id}
@@ -984,20 +1005,40 @@ export const Dashboard: React.FC = () => {
                           {cvssVal !== null ? (
                             <span
                               dir="ltr"
-                              title={vuln.cvss_vector ? `${vuln.cvss_vector} (درجة ${cvssVal.toFixed(1)})` : `CVSS Base: ${cvssVal.toFixed(1)}`}
+                              title={vuln.cvss_vector ? `${vuln.cvss_vector} (${vuln.cvss_source || 'Official'}: ${cvssVal.toFixed(1)})` : `CVSS ${cvssVerLabel}${cvssVal.toFixed(1)}`}
                               className={`px-2 py-0.5 rounded font-mono text-xs border flex items-center gap-1 ${cvssBadgeClass}`}
                             >
                               <span>⚡</span>
-                              <span>CVSS {cvssVal.toFixed(1)}</span>
+                              <span>CVSS {cvssVerLabel}{cvssVal.toFixed(1)}</span>
                             </span>
                           ) : (
-                            <span dir="ltr" title="درجة CVSS غير محددة" className="px-2 py-0.5 rounded bg-slate-800/60 font-mono text-xs text-slate-500 border border-slate-800">
-                              CVSS N/A
+                            <span dir="ltr" title={`حالة CVSS: ${vuln.cvss_status || 'UNAVAILABLE'}`} className="px-2 py-0.5 rounded bg-slate-800/60 font-mono text-xs text-slate-400 border border-slate-800">
+                              {cvssMissingLabel}
                             </span>
                           )}
                           {vuln.cwe_id && (
                             <span dir="ltr" className="px-2 py-0.5 rounded bg-purple-950/60 font-mono text-xs text-purple-300 border border-purple-800/50">
                               {vuln.cwe_id}
+                            </span>
+                          )}
+                          {vuln.is_cisa_kev === true && (
+                            <span dir="ltr" title={`CISA KEV Added: ${vuln.kev_date_added || 'Verified'}`} className="px-2 py-0.5 rounded bg-rose-950/80 font-mono text-xs text-rose-200 border border-rose-600 font-bold">
+                              ⚠️ CISA KEV
+                            </span>
+                          )}
+                          {epssVal !== null && (
+                            <span dir="ltr" title={vuln.epss_date ? `FIRST EPSS (${vuln.epss_date})` : 'FIRST EPSS'} className="px-2 py-0.5 rounded bg-indigo-950/70 font-mono text-xs text-indigo-300 border border-indigo-700/60">
+                              EPSS {(epssVal * 100).toFixed(1)}%
+                            </span>
+                          )}
+                          {vuln.has_source_divergence === true && (
+                            <span title="تباين رسمي بين تقييمات CVSS من مصادر معتمدة (NVD/CNA/ADP)" className="px-2 py-0.5 rounded bg-amber-950/60 text-amber-300 text-xs border border-amber-700/60">
+                              تباين مصادر
+                            </span>
+                          )}
+                          {vuln.enrichment_status && (
+                            <span dir="ltr" className="px-2 py-0.5 rounded bg-slate-900/90 font-mono text-[11px] text-slate-300 border border-slate-700">
+                              {vuln.enrichment_status}
                             </span>
                           )}
                         </div>
@@ -1014,7 +1055,7 @@ export const Dashboard: React.FC = () => {
                       {/* Summary URL */}
                       <div className="mt-2 text-xs text-slate-400 font-mono">
                         <span className="font-sans text-slate-500 font-bold">الرابط المتأثر: </span>
-                        <span dir="ltr" className="text-cyan-300 select-all">{vuln.url}</span>
+                        <span dir="ltr" className="text-cyan-300 select-all">{vuln.url || 'غير محدد'}</span>
                       </div>
 
                       {/* Expandable Technical Details */}
@@ -1027,31 +1068,52 @@ export const Dashboard: React.FC = () => {
                             </div>
                           )}
 
-                          {(cvssVal !== null || vuln.cvss_vector || vuln.owasp_category) && (
-                            <div className="flex items-center gap-2 flex-wrap text-xs">
-                              {cvssVal !== null && (
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-bold text-slate-300">مقياس CVSS v3.1:</span>
-                                  <span className={`px-2 py-0.5 rounded font-mono font-bold border ${cvssBadgeClass}`}>
-                                    درجة {cvssVal.toFixed(1)}
-                                  </span>
-                                </div>
-                              )}
-                              {vuln.cvss_vector && (
-                                <code dir="ltr" className="px-2 py-0.5 rounded bg-slate-950 text-cyan-300 font-mono text-xs border border-slate-800 select-all" title="CVSS v3.1 Vector String">
-                                  {vuln.cvss_vector}
-                                </code>
-                              )}
-                              {vuln.owasp_category && (
-                                <div className="flex items-center gap-1.5 mr-auto">
-                                  <span className="font-bold text-slate-300">تصنيف OWASP:</span>
-                                  <span className="px-2 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono text-xs border border-slate-700">
-                                    {vuln.owasp_category}
-                                  </span>
-                                </div>
-                              )}
+                          <div className="flex items-center gap-2.5 flex-wrap text-xs">
+                            {cvssVal !== null && (
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-bold text-slate-300">مقياس CVSS {vuln.cvss_version ? `v${vuln.cvss_version}` : ''}:</span>
+                                <span className={`px-2 py-0.5 rounded font-mono font-bold border ${cvssBadgeClass}`}>
+                                  درجة {cvssVal.toFixed(1)}{vuln.cvss_source ? ` (${vuln.cvss_source})` : ''}
+                                </span>
+                              </div>
+                            )}
+                            {vuln.cvss_vector && (
+                              <code dir="ltr" className="px-2 py-0.5 rounded bg-slate-950 text-cyan-300 font-mono text-xs border border-slate-800 select-all" title="Official CVSS Vector String">
+                                {vuln.cvss_vector}
+                              </code>
+                            )}
+                            {vuln.scanner_severity && (
+                              <span className="px-2 py-0.5 rounded bg-slate-900 text-slate-300 font-mono text-xs border border-slate-700">
+                                خطورة الأداة: {vuln.scanner_severity}
+                              </span>
+                            )}
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-bold text-slate-300">تصنيف OWASP:</span>
+                              <span className="px-2 py-0.5 rounded bg-slate-800 text-cyan-300 font-mono text-xs border border-slate-700">
+                                {primaryOwasp || 'غير مصنف مرجعياً'}
+                              </span>
                             </div>
-                          )}
+                            {vuln.owasp_api_category && (
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-bold text-slate-300">OWASP API 2023:</span>
+                                <span className="px-2 py-0.5 rounded bg-slate-800 text-amber-300 font-mono text-xs border border-slate-700">
+                                  {vuln.owasp_api_category}
+                                </span>
+                              </div>
+                            )}
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-bold text-slate-300">CISA KEV:</span>
+                              <span className="px-2 py-0.5 rounded bg-slate-900 text-slate-300 font-mono text-xs border border-slate-700">
+                                {vuln.is_cisa_kev === true ? 'نعم (مستغلة نشطاً)' : vuln.is_cisa_kev === false ? 'لا' : (vuln.kev_status || 'غير متوفر مرجعياً')}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-bold text-slate-300">FIRST EPSS:</span>
+                              <span className="px-2 py-0.5 rounded bg-slate-900 text-slate-300 font-mono text-xs border border-slate-700">
+                                {epssVal !== null ? `${(epssVal * 100).toFixed(2)}%${vuln.epss_date ? ` (${vuln.epss_date})` : ''}` : (vuln.epss_status || 'غير متوفر مرجعياً')}
+                              </span>
+                            </div>
+                          </div>
 
                           {vuln.evidence && (
                             <div>
