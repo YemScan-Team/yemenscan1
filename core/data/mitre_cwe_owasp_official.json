@@ -26,7 +26,7 @@
       "source_url": "https://owasp.org/API-Security/editions/2023/en/0x11-t10/",
       "relationship_source": "OWASP API Security Top 10:2023 '### External' CWE lists (github.com/OWASP/API-Security/editions/2023/en); verified 20 unique CWEs, API6 has none"
     },
-    "total_weaknesses_bundled": 297,
+    "total_weaknesses_bundled": 329,
     "owasp_2025_cwe_count": 249,
     "owasp_2021_cwe_count": 196,
     "owasp_api_2023_cwe_count": 20,
@@ -41,7 +41,7 @@
       ],
       "owasp_api_2023_changes": []
     },
-    "last_atomic_sync_at": "2026-12-03T20:22:16.893520+00:00"
+    "last_atomic_sync_at": "2026-12-04T21:15:06.546850+00:00"
   },
   "owasp_2025_categories": {
     "A01:2025-Broken Access Control": {
@@ -2276,6 +2276,20 @@
         "API8:2023-Security Misconfiguration"
       ]
     },
+    "CWE-19": {
+      "cwe_id": "CWE-19",
+      "name": "Data Processing Errors",
+      "abstraction": "Category",
+      "status": "Draft",
+      "description": "Weaknesses in this category are typically found in functionality that processes data. Data processing is the manipulation of input to retrieve or save information.",
+      "mapping_usage": "Prohibited",
+      "mapping_rationale": "This entry is a Grouping. Using groupings for mapping has been discouraged since 2019. They are informal organizational groupings of weaknesses that can help CWE users with data aggregation, navigation, and browsing. However, they are not weaknesses in themselves.",
+      "remediation": null,
+      "source_url": "https://cwe.mitre.org/data/definitions/19.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-20": {
       "cwe_id": "CWE-20",
       "name": "Improper Input Validation",
@@ -2332,6 +2346,62 @@
       ],
       "owasp_api_2023": []
     },
+    "CWE-24": {
+      "cwe_id": "CWE-24",
+      "name": "Path Traversal: '../filedir'",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product uses external input to construct a pathname that should be within a restricted directory, but it does not properly neutralize \"../\" sequences that can resolve to a location that is outside of that directory.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Assume all input is malicious. Use an \"accept known good\" input validation strategy, i.e., use a list of acceptable inputs that strictly conform to specifications. Reject any input that does not strictly conform to specifications, or transform it into something that does.\n\n\nWhen performing input validation, consider all potentially relevant properties, including length, type of input, the full range of acceptable values, missing or extra inputs, syntax, consistency across related fields, and conformance to business rules. As an example of business rule logic, \"boat\" may be syntactically valid because it only contains alphanumeric characters, but it is not valid if the input is only expected to contain colors such as \"red\" or \"blue.\"\n\n\nDo not rely exclusively on looking for malicious or malformed inputs. This is likely to miss at least one undesirable input, especially if the code's environment changes. This can give attackers enough room to bypass the intended validation. However, denylists can be useful for detecting potential attacks or determining which inputs are so malformed that they should be rejected outright.\n\n\nWhen validating filenames, use stringent allowlists that limit the character set to be used. If feasible, only allow a single \".\" character in the filename to avoid weaknesses such as CWE-23, and exclude directory separators such as \"/\" to avoid CWE-36. Use a list of allowable file extensions, which will help to avoid CWE-434.\n\n\nDo not rely exclusively on a filtering mechanism that removes potentially dangerous characters. This is equivalent to a denylist, which may be incomplete (CWE-184). For example, filtering \"/\" is insufficient protection if the filesystem also supports the use of \"\\\" as a directory separator. Another possible error could occur when the filtering is applied in a way that still produces dangerous data (CWE-182). For example, if \"../\" sequences are removed from the \".../...//\" string in a sequential fashion, two instances of \"../\" would be removed from the original string, but the remaining characters would still form the \"../\" string. Inputs should be decoded and canonicalized to the application's current internal representation before being validated (CWE-180). Make sure that the application does not decode the same input twice (CWE-174). Such errors could be used to bypass allowlist validation schemes by introducing dangerous inputs after they have been checked.",
+      "source_url": "https://cwe.mitre.org/data/definitions/24.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-28": {
+      "cwe_id": "CWE-28",
+      "name": "Path Traversal: '..\\filedir'",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product uses external input to construct a pathname that should be within a restricted directory, but it does not properly neutralize \"..\\\" sequences that can resolve to a location that is outside of that directory.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Assume all input is malicious. Use an \"accept known good\" input validation strategy, i.e., use a list of acceptable inputs that strictly conform to specifications. Reject any input that does not strictly conform to specifications, or transform it into something that does.\n\n\nWhen performing input validation, consider all potentially relevant properties, including length, type of input, the full range of acceptable values, missing or extra inputs, syntax, consistency across related fields, and conformance to business rules. As an example of business rule logic, \"boat\" may be syntactically valid because it only contains alphanumeric characters, but it is not valid if the input is only expected to contain colors such as \"red\" or \"blue.\"\n\n\nDo not rely exclusively on looking for malicious or malformed inputs. This is likely to miss at least one undesirable input, especially if the code's environment changes. This can give attackers enough room to bypass the intended validation. However, denylists can be useful for detecting potential attacks or determining which inputs are so malformed that they should be rejected outright.\n\n\nWhen validating filenames, use stringent allowlists that limit the character set to be used. If feasible, only allow a single \".\" character in the filename to avoid weaknesses such as CWE-23, and exclude directory separators such as \"/\" to avoid CWE-36. Use a list of allowable file extensions, which will help to avoid CWE-434.\n\n\nDo not rely exclusively on a filtering mechanism that removes potentially dangerous characters. This is equivalent to a denylist, which may be incomplete (CWE-184). For example, filtering \"/\" is insufficient protection if the filesystem also supports the use of \"\\\" as a directory separator. Another possible error could occur when the filtering is applied in a way that still produces dangerous data (CWE-182). For example, if \"../\" sequences are removed from the \".../...//\" string in a sequential fashion, two instances of \"../\" would be removed from the original string, but the remaining characters would still form the \"../\" string. Inputs should be decoded and canonicalized to the application's current internal representation before being validated (CWE-180). Make sure that the application does not decode the same input twice (CWE-174). Such errors could be used to bypass allowlist validation schemes by introducing dangerous inputs after they have been checked.",
+      "source_url": "https://cwe.mitre.org/data/definitions/28.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-29": {
+      "cwe_id": "CWE-29",
+      "name": "Path Traversal: '\\..\\filename'",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product uses external input to construct a pathname that should be within a restricted directory, but it does not properly neutralize '\\..\\filename' (leading backslash dot dot) sequences that can resolve to a location that is outside of that directory.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Assume all input is malicious. Use an \"accept known good\" input validation strategy, i.e., use a list of acceptable inputs that strictly conform to specifications. Reject any input that does not strictly conform to specifications, or transform it into something that does.\n\n\nWhen performing input validation, consider all potentially relevant properties, including length, type of input, the full range of acceptable values, missing or extra inputs, syntax, consistency across related fields, and conformance to business rules. As an example of business rule logic, \"boat\" may be syntactically valid because it only contains alphanumeric characters, but it is not valid if the input is only expected to contain colors such as \"red\" or \"blue.\"\n\n\nDo not rely exclusively on looking for malicious or malformed inputs. This is likely to miss at least one undesirable input, especially if the code's environment changes. This can give attackers enough room to bypass the intended validation. However, denylists can be useful for detecting potential attacks or determining which inputs are so malformed that they should be rejected outright.\n\n\nWhen validating filenames, use stringent allowlists that limit the character set to be used. If feasible, only allow a single \".\" character in the filename to avoid weaknesses such as CWE-23, and exclude directory separators such as \"/\" to avoid CWE-36. Use a list of allowable file extensions, which will help to avoid CWE-434.\n\n\nDo not rely exclusively on a filtering mechanism that removes potentially dangerous characters. This is equivalent to a denylist, which may be incomplete (CWE-184). For example, filtering \"/\" is insufficient protection if the filesystem also supports the use of \"\\\" as a directory separator. Another possible error could occur when the filtering is applied in a way that still produces dangerous data (CWE-182). For example, if \"../\" sequences are removed from the \".../...//\" string in a sequential fashion, two instances of \"../\" would be removed from the original string, but the remaining characters would still form the \"../\" string. Inputs should be decoded and canonicalized to the application's current internal representation before being validated (CWE-180). Make sure that the application does not decode the same input twice (CWE-174). Such errors could be used to bypass allowlist validation schemes by introducing dangerous inputs after they have been checked.",
+      "source_url": "https://cwe.mitre.org/data/definitions/29.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-32": {
+      "cwe_id": "CWE-32",
+      "name": "Path Traversal: '...' (Triple Dot)",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product uses external input to construct a pathname that should be within a restricted directory, but it does not properly neutralize '...' (triple dot) sequences that can resolve to a location that is outside of that directory.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Assume all input is malicious. Use an \"accept known good\" input validation strategy, i.e., use a list of acceptable inputs that strictly conform to specifications. Reject any input that does not strictly conform to specifications, or transform it into something that does.\n\n\nWhen performing input validation, consider all potentially relevant properties, including length, type of input, the full range of acceptable values, missing or extra inputs, syntax, consistency across related fields, and conformance to business rules. As an example of business rule logic, \"boat\" may be syntactically valid because it only contains alphanumeric characters, but it is not valid if the input is only expected to contain colors such as \"red\" or \"blue.\"\n\n\nDo not rely exclusively on looking for malicious or malformed inputs. This is likely to miss at least one undesirable input, especially if the code's environment changes. This can give attackers enough room to bypass the intended validation. However, denylists can be useful for detecting potential attacks or determining which inputs are so malformed that they should be rejected outright.\n\n\nWhen validating filenames, use stringent allowlists that limit the character set to be used. If feasible, only allow a single \".\" character in the filename to avoid weaknesses such as CWE-23, and exclude directory separators such as \"/\" to avoid CWE-36. Use a list of allowable file extensions, which will help to avoid CWE-434.\n\n\nDo not rely exclusively on a filtering mechanism that removes potentially dangerous characters. This is equivalent to a denylist, which may be incomplete (CWE-184). For example, filtering \"/\" is insufficient protection if the filesystem also supports the use of \"\\\" as a directory separator. Another possible error could occur when the filtering is applied in a way that still produces dangerous data (CWE-182). For example, if \"../\" sequences are removed from the \".../...//\" string in a sequential fashion, two instances of \"../\" would be removed from the original string, but the remaining characters would still form the \"../\" string. Inputs should be decoded and canonicalized to the application's current internal representation before being validated (CWE-180). Make sure that the application does not decode the same input twice (CWE-174). Such errors could be used to bypass allowlist validation schemes by introducing dangerous inputs after they have been checked.",
+      "source_url": "https://cwe.mitre.org/data/definitions/32.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-35": {
       "cwe_id": "CWE-35",
       "name": "Path Traversal: '.../...//'",
@@ -2361,6 +2431,20 @@
       "owasp_2025": [
         "A01:2025-Broken Access Control"
       ],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-50": {
+      "cwe_id": "CWE-50",
+      "name": "Path Equivalence: '//multiple/leading/slash'",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product accepts path input in the form of multiple leading slash ('//multiple/leading/slash') without appropriate validation, which can lead to ambiguous path resolution and allow an attacker to traverse the file system to unintended locations or access arbitrary files.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": null,
+      "source_url": "https://cwe.mitre.org/data/definitions/50.html",
+      "owasp_2025": [],
       "owasp_2021": [],
       "owasp_api_2023": []
     },
@@ -2552,6 +2636,20 @@
       "owasp_2021": [
         "A03:2021-Injection"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-81": {
+      "cwe_id": "CWE-81",
+      "name": "Improper Neutralization of Script in an Error Message Web Page",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product receives input from an upstream component, but it does not neutralize or incorrectly neutralizes special characters that could be interpreted as web-scripting elements when they are sent to an error page.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Do not write user-controlled input to error pages. Carefully check each input parameter against a rigorous positive specification (allowlist) defining the specific characters and format allowed. All input should be neutralized, not just parameters that the user is supposed to specify, but all data in the request, including hidden fields, cookies, headers, the URL itself, and so forth. A common mistake that leads to continuing XSS vulnerabilities is to validate only fields that are expected to be redisplayed by the site. We often encounter data from the request that is reflected by the application server or the application that the development team did not anticipate. Also, a field that is not currently reflected may be used by a future developer. Therefore, validating ALL parts of the HTTP request is recommended.",
+      "source_url": "https://cwe.mitre.org/data/definitions/81.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-83": {
@@ -2980,6 +3078,20 @@
       "owasp_2021": [],
       "owasp_api_2023": []
     },
+    "CWE-121": {
+      "cwe_id": "CWE-121",
+      "name": "Stack-based Buffer Overflow",
+      "abstraction": "Variant",
+      "status": "Draft",
+      "description": "The product writes past the end of a buffer that was allocated on the stack.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Use automatic buffer overflow detection mechanisms that are offered by certain compilers or compiler extensions. Examples include: the Microsoft Visual Studio /GS flag, Fedora/Red Hat FORTIFY_SOURCE GCC flag, StackGuard, and ProPolice, which provide various mechanisms including canary-based detection and range/index checking. \n\n\n D3-SFCV (Stack Frame Canary Validation) from D3FEND [REF-1334] discusses canary-based detection in detail. Use an abstraction library to abstract away risky APIs. Not a complete solution.",
+      "source_url": "https://cwe.mitre.org/data/definitions/121.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-125": {
       "cwe_id": "CWE-125",
       "name": "Out-of-bounds Read",
@@ -3042,6 +3154,20 @@
       "owasp_2021": [],
       "owasp_api_2023": []
     },
+    "CWE-178": {
+      "cwe_id": "CWE-178",
+      "name": "Improper Handling of Case Sensitivity",
+      "abstraction": "Base",
+      "status": "Incomplete",
+      "description": "The product does not properly account for differences in case sensitivity when accessing or determining the properties of a resource, leading to inconsistent results.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Avoid making decisions based on names of resources (e.g. files) if those resources can have alternate names. Assume all input is malicious. Use an \"accept known good\" input validation strategy, i.e., use a list of acceptable inputs that strictly conform to specifications. Reject any input that does not strictly conform to specifications, or transform it into something that does.\n\n\nWhen performing input validation, consider all potentially relevant properties, including length, type of input, the full range of acceptable values, missing or extra inputs, syntax, consistency across related fields, and conformance to business rules. As an example of business rule logic, \"boat\" may be syntactically valid because it only contains alphanumeric characters, but it is not valid if the input is only expected to contain colors such as \"red\" or \"blue.\"\n\n\nDo not rely exclusively on looking for malicious or malformed inputs. This is likely to miss at least one undesirable input, especially if the code's environment changes. This can give attackers enough room to bypass the intended validation. However, denylists can be useful for detecting potential attacks or determining which inputs are so malformed that they should be rejected outright.",
+      "source_url": "https://cwe.mitre.org/data/definitions/178.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-183": {
       "cwe_id": "CWE-183",
       "name": "Permissive List of Allowed Inputs",
@@ -3074,6 +3200,20 @@
       "owasp_2021": [
         "A03:2021-Injection"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-185": {
+      "cwe_id": "CWE-185",
+      "name": "Incorrect Regular Expression",
+      "abstraction": "Base",
+      "status": "Draft",
+      "description": "The product specifies a regular expression in a way that causes data to be improperly matched or compared.",
+      "mapping_usage": "Allowed-with-Review",
+      "mapping_rationale": "This CWE entry is a Class and might have Base-level children that would be more appropriate",
+      "remediation": "Regular expressions can become error prone when defining a complex language even for those experienced in writing grammars. Determine if several smaller regular expressions simplify one large regular expression. Also, subject the regular expression to thorough testing techniques such as equivalence partitioning, boundary value analysis, and robustness. After testing and a reasonable confidence level is achieved, a regular expression may not be foolproof. If an exploit is allowed to slip through, then record the exploit and refactor the regular expression.",
+      "source_url": "https://cwe.mitre.org/data/definitions/185.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-190": {
@@ -3128,6 +3268,34 @@
       ],
       "owasp_api_2023": []
     },
+    "CWE-202": {
+      "cwe_id": "CWE-202",
+      "name": "Exposure of Sensitive Information Through Data Queries",
+      "abstraction": "Base",
+      "status": "Draft",
+      "description": "When trying to keep information confidential, an attacker can often infer some of the information by using statistics.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "This is a complex topic. See the [REF-1492] for a good discussion of best practices.",
+      "source_url": "https://cwe.mitre.org/data/definitions/202.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-203": {
+      "cwe_id": "CWE-203",
+      "name": "Observable Discrepancy",
+      "abstraction": "Base",
+      "status": "Incomplete",
+      "description": "The product behaves differently or sends different responses under different circumstances in a way that is observable to an unauthorized actor.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Compartmentalize the system to have \"safe\" areas where trust boundaries can be unambiguously drawn. Do not allow sensitive data to go outside of the trust boundary and always be careful when interfacing with a compartment outside of the safe area.\n\n\nEnsure that appropriate compartmentalization is built into the system design, and the compartmentalization allows for and reinforces privilege separation functionality. Architects and designers should rely on the principle of least privilege to decide the appropriate time to use privileges and the time to drop privileges. Ensure that error messages only contain minimal details that are useful to the intended audience and no one else. The messages need to strike the balance between being too cryptic (which can confuse users) or being too detailed (which may reveal more than intended). The messages should not reveal the methods that were used to determine the error. Attackers can use detailed information to refine or optimize their original attack, thereby increasing their chances of success.\n\n\nIf errors must be captured in some detail, record them in log messages, but consider what could occur if the log messages can be viewed by attackers. Highly sensitive information such as passwords should never be saved to log files.\n\n\nAvoid inconsistent messaging that might accidentally tip off an attacker about internal state, such as whether a user account exists or not.",
+      "source_url": "https://cwe.mitre.org/data/definitions/203.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-204": {
       "cwe_id": "CWE-204",
       "name": "Observable Response Discrepancy",
@@ -3143,6 +3311,20 @@
       "owasp_api_2023": [
         "API2:2023-Broken Authentication"
       ]
+    },
+    "CWE-208": {
+      "cwe_id": "CWE-208",
+      "name": "Observable Timing Discrepancy",
+      "abstraction": "Base",
+      "status": "Incomplete",
+      "description": "Two separate operations in a product require different amounts of time to complete, in a way that is observable to an actor and reveals security-relevant information about the state of the product, such as whether a particular operation was successful or not.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": null,
+      "source_url": "https://cwe.mitre.org/data/definitions/208.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
     },
     "CWE-209": {
       "cwe_id": "CWE-209",
@@ -4641,6 +4823,20 @@
       "owasp_2021": [],
       "owasp_api_2023": []
     },
+    "CWE-367": {
+      "cwe_id": "CWE-367",
+      "name": "Time-of-check Time-of-use (TOCTOU) Race Condition",
+      "abstraction": "Base",
+      "status": "Incomplete",
+      "description": "The product checks the state of a resource before using that resource, but the resource's state can change between the check and the use in a way that invalidates the results of the check.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "The most basic advice for TOCTOU vulnerabilities is to not perform a check before the use. This does not resolve the underlying issue of the execution of a function on a resource whose state and identity cannot be assured, but it does help to limit the false sense of security given by the check. When the file being altered is owned by the current user and group, set the effective gid and uid to that of the current user and group when executing this statement.",
+      "source_url": "https://cwe.mitre.org/data/definitions/367.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-369": {
       "cwe_id": "CWE-369",
       "name": "Divide By Zero",
@@ -4853,6 +5049,34 @@
       "owasp_2021": [
         "A01:2021-Broken Access Control"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-404": {
+      "cwe_id": "CWE-404",
+      "name": "Improper Resource Shutdown or Release",
+      "abstraction": "Class",
+      "status": "Draft",
+      "description": "The product does not release or incorrectly releases a resource before it is made available for re-use.",
+      "mapping_usage": "Allowed-with-Review",
+      "mapping_rationale": "This CWE entry is a Class and might have Base-level children that would be more appropriate",
+      "remediation": "Use a language that does not allow this weakness to occur or provides constructs that make this weakness easier to avoid.\n\n\nFor example, languages such as Java, Ruby, and Lisp perform automatic garbage collection that releases memory for objects that have been deallocated. It is good practice to be responsible for freeing all resources you allocate and to be consistent with how and where you free memory in a function. If you allocate memory that you intend to free upon completion of the function, you must be sure to free the memory at all exit points for that function including error conditions.",
+      "source_url": "https://cwe.mitre.org/data/definitions/404.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-405": {
+      "cwe_id": "CWE-405",
+      "name": "Asymmetric Resource Consumption (Amplification)",
+      "abstraction": "Class",
+      "status": "Incomplete",
+      "description": "The product does not properly control situations in which an adversary can cause the product to consume or produce excessive resources without requiring the adversary to invest equivalent work or otherwise prove authorization, i.e., the adversary's influence is \"asymmetric.\"",
+      "mapping_usage": "Allowed-with-Review",
+      "mapping_rationale": "This CWE entry is a Class and might have Base-level children that would be more appropriate",
+      "remediation": "An application must make resources available to a client commensurate with the client's access level. An application must, at all times, keep track of allocated resources and meter their usage appropriately.",
+      "source_url": "https://cwe.mitre.org/data/definitions/405.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-416": {
@@ -5093,6 +5317,20 @@
       "owasp_2021": [],
       "owasp_api_2023": []
     },
+    "CWE-459": {
+      "cwe_id": "CWE-459",
+      "name": "Incomplete Cleanup",
+      "abstraction": "Base",
+      "status": "Draft",
+      "description": "The product does not properly \"clean up\" and remove temporary or supporting resources after they have been used.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Temporary files and other supporting resources should be deleted/released immediately after they are no longer needed.",
+      "source_url": "https://cwe.mitre.org/data/definitions/459.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-460": {
       "cwe_id": "CWE-460",
       "name": "Improper Cleanup on Thrown Exception",
@@ -5159,6 +5397,20 @@
       "owasp_2021": [
         "A04:2021-Insecure Design"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-473": {
+      "cwe_id": "CWE-473",
+      "name": "PHP External Variable Modification",
+      "abstraction": "Variant",
+      "status": "Draft",
+      "description": "A PHP application does not properly protect against the modification of variables from external sources, such as query parameters or cookies. This can expose the application to numerous weaknesses that would not exist otherwise.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Carefully identify which variables can be controlled or influenced by an external user, and consider adopting a naming convention to emphasize when externally modifiable variables are being used. An application should be reluctant to trust variables that have been initialized outside of its trust boundary. Ensure adequate checking is performed when relying on input from outside a trust boundary. Do not allow your application to run with register_globals enabled. If you implement a register_globals emulator, be extremely careful of variable extraction, dynamic evaluation, and similar issues, since weaknesses in your emulation could allow external variable modification to take place even without register_globals.",
+      "source_url": "https://cwe.mitre.org/data/definitions/473.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-476": {
@@ -5481,6 +5733,48 @@
       ],
       "owasp_api_2023": []
     },
+    "CWE-527": {
+      "cwe_id": "CWE-527",
+      "name": "Exposure of Version-Control Repository to an Unauthorized Control Sphere",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product stores a CVS, git, or other source-control repository in a directory, archive, or other resource that is stored, transferred, or otherwise made accessible to unauthorized actors.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Recommendations include removing any CVS directories and repositories from the production server, disabling the use of remote CVS repositories, and ensuring that the latest CVS patches and version updates have been performed.",
+      "source_url": "https://cwe.mitre.org/data/definitions/527.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-528": {
+      "cwe_id": "CWE-528",
+      "name": "Exposure of Core Dump File to an Unauthorized Control Sphere",
+      "abstraction": "Variant",
+      "status": "Draft",
+      "description": "The product generates a core dump file in a directory, archive, or other resource that is stored, transferred, or otherwise made accessible to unauthorized actors.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Protect the core dump files from unauthorized access.",
+      "source_url": "https://cwe.mitre.org/data/definitions/528.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-529": {
+      "cwe_id": "CWE-529",
+      "name": "Exposure of Access Control List Files to an Unauthorized Control Sphere",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product stores access control list files in a directory or other container that is accessible to actors outside of the intended control sphere.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Protect access control list files.",
+      "source_url": "https://cwe.mitre.org/data/definitions/529.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-530": {
       "cwe_id": "CWE-530",
       "name": "Exposure of Backup File to an Unauthorized Control Sphere",
@@ -5667,6 +5961,20 @@
       "owasp_2021": [
         "A01:2021-Broken Access Control"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-553": {
+      "cwe_id": "CWE-553",
+      "name": "Command Shell in Externally Accessible Directory",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "A possible shell file exists in /cgi-bin/ or other accessible directories. This is extremely dangerous and can be used by an attacker to execute commands on the web server.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Remove any Shells accessible under the web root folder and children directories.",
+      "source_url": "https://cwe.mitre.org/data/definitions/553.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-564": {
@@ -6041,6 +6349,34 @@
       ],
       "owasp_api_2023": []
     },
+    "CWE-647": {
+      "cwe_id": "CWE-647",
+      "name": "Use of Non-Canonical URL Paths for Authorization Decisions",
+      "abstraction": "Variant",
+      "status": "Incomplete",
+      "description": "The product defines policy namespaces and makes authorization decisions based on the assumption that a URL is canonical.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Variant level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Make access control policy based on path information in canonical form, with all alternate encodings rejected (which can be accomplished by a default deny rule). Consider very restrictive regular expressions to validate that the path is in the expected form. Reject all alternate path encodings that are not in the expected canonical form.",
+      "source_url": "https://cwe.mitre.org/data/definitions/647.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-648": {
+      "cwe_id": "CWE-648",
+      "name": "Incorrect Use of Privileged APIs",
+      "abstraction": "Base",
+      "status": "Incomplete",
+      "description": "The product does not conform to the API requirements for a function call that requires extra privileges. This could allow attackers to gain privileges by causing the function to be called incorrectly.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Before calling privileged APIs, always ensure that the assumptions made by the privileged code hold true prior to making the call. Know architecture and implementation weaknesses of the privileged APIs and make sure to account for these weaknesses before calling the privileged APIs to ensure that they can be called safely.",
+      "source_url": "https://cwe.mitre.org/data/definitions/648.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-650": {
       "cwe_id": "CWE-650",
       "name": "Trusting HTTP Permission Methods on the Server Side",
@@ -6143,6 +6479,20 @@
       ],
       "owasp_api_2023": []
     },
+    "CWE-665": {
+      "cwe_id": "CWE-665",
+      "name": "Improper Initialization",
+      "abstraction": "Class",
+      "status": "Draft",
+      "description": "The product does not initialize or incorrectly initializes a resource.",
+      "mapping_usage": "Discouraged",
+      "mapping_rationale": "This CWE entry is a level-1 Class (i.e., a child of a Pillar). It might have lower-level children that would be more appropriate",
+      "remediation": "Use a language that does not allow this weakness to occur or provides constructs that make this weakness easier to avoid.\n\n\nFor example, in Java, if the programmer does not explicitly initialize a variable, then the code could produce a compile-time error (if the variable is local) or automatically initialize the variable to the default value for the variable's type. In Perl, if explicit initialization is not performed, then a default value of undef is assigned, which is interpreted as 0, false, or an equivalent value depending on the context in which the variable is accessed. Identify all variables and data stores that receive information from external sources, and apply input validation to make sure that they are only initialized to expected values.",
+      "source_url": "https://cwe.mitre.org/data/definitions/665.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-668": {
       "cwe_id": "CWE-668",
       "name": "Exposure of Resource to Wrong Sphere",
@@ -6159,6 +6509,20 @@
       "owasp_2021": [
         "A01:2021-Broken Access Control"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-670": {
+      "cwe_id": "CWE-670",
+      "name": "Always-Incorrect Control Flow Implementation",
+      "abstraction": "Class",
+      "status": "Draft",
+      "description": "The code contains a control flow path that does not reflect the algorithm that the path is intended to implement, leading to incorrect behavior any time this path is navigated.",
+      "mapping_usage": "Allowed-with-Review",
+      "mapping_rationale": "This CWE entry is a Class and might have Base-level children that would be more appropriate",
+      "remediation": null,
+      "source_url": "https://cwe.mitre.org/data/definitions/670.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-676": {
@@ -6209,6 +6573,20 @@
       "owasp_2021": [],
       "owasp_api_2023": []
     },
+    "CWE-704": {
+      "cwe_id": "CWE-704",
+      "name": "Incorrect Type Conversion or Cast",
+      "abstraction": "Class",
+      "status": "Incomplete",
+      "description": "The product does not correctly convert an object, resource, or structure from one type to a different type.",
+      "mapping_usage": "Allowed-with-Review",
+      "mapping_rationale": "This CWE entry is a Class and might have Base-level children that would be more appropriate",
+      "remediation": null,
+      "source_url": "https://cwe.mitre.org/data/definitions/704.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-706": {
       "cwe_id": "CWE-706",
       "name": "Use of Incorrectly-Resolved Name or Reference",
@@ -6223,6 +6601,20 @@
       "owasp_2021": [
         "A01:2021-Broken Access Control"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-707": {
+      "cwe_id": "CWE-707",
+      "name": "Improper Neutralization",
+      "abstraction": "Pillar",
+      "status": "Incomplete",
+      "description": "The product does not ensure or incorrectly ensures that structured messages or data are well-formed and that certain security properties are met before being used when received from an upstream component, or before being sent to a downstream component.",
+      "mapping_usage": "Discouraged",
+      "mapping_rationale": "This CWE entry is extremely high-level, a Pillar.",
+      "remediation": null,
+      "source_url": "https://cwe.mitre.org/data/definitions/707.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-720": {
@@ -6621,6 +7013,20 @@
       ],
       "owasp_api_2023": []
     },
+    "CWE-843": {
+      "cwe_id": "CWE-843",
+      "name": "Access of Resource Using Incompatible Type",
+      "abstraction": "Base",
+      "status": "Incomplete",
+      "description": "The product allocates or initializes a resource such as a pointer, object, or variable using one type, but it later accesses that resource using a type that is incompatible with the original type. (Roles: Common-Name, Common-Name)",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": null,
+      "source_url": "https://cwe.mitre.org/data/definitions/843.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
     "CWE-862": {
       "cwe_id": "CWE-862",
       "name": "Missing Authorization",
@@ -6655,6 +7061,34 @@
       "owasp_2021": [
         "A01:2021-Broken Access Control"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-908": {
+      "cwe_id": "CWE-908",
+      "name": "Use of Uninitialized Resource",
+      "abstraction": "Base",
+      "status": "Incomplete",
+      "description": "The product uses or accesses a resource that has not been initialized.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": "Explicitly initialize the resource before use. If this is performed through an API function or standard procedure, follow all required steps. Pay close attention to complex conditionals that affect initialization, since some branches might not perform the initialization. Avoid race conditions (CWE-362) during initialization routines.",
+      "source_url": "https://cwe.mitre.org/data/definitions/908.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
+      "owasp_api_2023": []
+    },
+    "CWE-912": {
+      "cwe_id": "CWE-912",
+      "name": "Hidden Functionality",
+      "abstraction": "Class",
+      "status": "Incomplete",
+      "description": "The product contains functionality that is not documented, not part of the specification, and not accessible through an interface or command sequence that is obvious to the product's users or administrators.",
+      "mapping_usage": "Allowed-with-Review",
+      "mapping_rationale": "This CWE entry is a Class and might have Base-level children that would be more appropriate",
+      "remediation": "Always verify the integrity of the product that is being installed.",
+      "source_url": "https://cwe.mitre.org/data/definitions/912.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-913": {
@@ -7051,6 +7485,20 @@
       "owasp_2021": [
         "A05:2021-Security Misconfiguration"
       ],
+      "owasp_api_2023": []
+    },
+    "CWE-1188": {
+      "cwe_id": "CWE-1188",
+      "name": "Initialization of a Resource with an Insecure Default",
+      "abstraction": "Base",
+      "status": "Incomplete",
+      "description": "The product initializes or sets a resource with a default that is intended to be changed by the product's installer, administrator, or maintainer, but the default is not secure.",
+      "mapping_usage": "Allowed",
+      "mapping_rationale": "This CWE entry is at the Base level of abstraction, which is a preferred level of abstraction for mapping to the root causes of vulnerabilities.",
+      "remediation": null,
+      "source_url": "https://cwe.mitre.org/data/definitions/1188.html",
+      "owasp_2025": [],
+      "owasp_2021": [],
       "owasp_api_2023": []
     },
     "CWE-1216": {

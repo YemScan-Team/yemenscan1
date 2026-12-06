@@ -21,22 +21,33 @@ Authoritative Reference Standards:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from core.cvss_validator import (
     normalize_scanner_severity,
+    normalize_wapiti_level,
+    resolve_effective_severity,
+    select_preferred_cvss_assessment,
     validate_cvss_vector,
+    validate_scanner_published_cvss,
 )
 from core.cwe_owasp_kb import (
     CWE_CATALOG,
+    WAPITI_CWE_REVIEW_NOTES,
     assess_api_context,
+    classify_csp_evidence_violations,
     detect_api_context,
+    evaluate_cwe_mapping_policy,
+    evaluate_official_cwe_definition_review,
+    extract_http_response_context,
     get_cwe_metadata,
     is_nvd_cwe_placeholder,
     match_wapiti_official_cwe,
     normalize_cwe_id,
+    resolve_evidence_based_owasp,
     resolve_owasp_for_cwes,
 )
 
@@ -193,6 +204,12 @@ def classify_finding_category(
             return "technology_detection"
         if sev_up in ("INFO", "INFORMATIONAL") and (tag_set & tech_tag_markers):
             return "technology_detection"
+        if (
+            "http-missing-security-headers" in r_low
+            or "missing security headers" in t_low
+            or "misconfig" in tag_set
+        ):
+            return "vulnerability"
         if sev_up in ("INFO", "INFORMATIONAL"):
             return "informational"
 
@@ -212,7 +229,7 @@ def _extract_cwes(
     Returns: (primary_cwe, cwe_ids, placeholders, mapping_source, review_notes)
     """
     candidates: List[str] = []
-    for k in ("cwe_ids", "cwe_id", "cwe", "cwe-id"):
+    for k in ("scanner_cwe_ids", "cwe_ids", "cwe_id", "cwe", "cwe-id"):
         candidates.extend(_split_multi_values(data.get(k)))
 
     classif = _get_classification_dict(data)
@@ -240,7 +257,7 @@ def _extract_cwes(
             cwes.append(norm)
 
     if cwes:
-        mapping_source = "scanner_classification"
+        mapping_source = data.get("cwe_mapping_source") or "scanner_classification"
         return cwes[0], cwes, placeholders, mapping_source, review_notes
 
     # Official Wapiti 3.3.2 verified definition/module mapping ONLY for Wapiti findings
@@ -255,12 +272,14 @@ def _extract_cwes(
         src_ev = data.get("source_evidence") if isinstance(data.get("source_evidence"), dict) else {}
         mod_name = str(data.get("wapiti_module") or src_ev.get("module") or "")
         raw_refs = data.get("wapiti_references") or data.get("references")
+        explicit_cat = str(data.get("wapiti_category") or data.get("source_rule") or "").strip()
         wap_match = match_wapiti_official_cwe(
-            vuln_category=str(data.get("source_rule") or data.get("wapiti_category") or ""),
+            vuln_category=explicit_cat,
             module_name=mod_name,
             raw_references=raw_refs,
         )
-        if not wap_match and data.get("title"):
+        # Only fall back to `title` if NO explicit Wapiti category/source_rule was supplied
+        if not wap_match and not explicit_cat and data.get("title"):
             wap_match = match_wapiti_official_cwe(
                 vuln_category=str(data.get("title") or ""),
                 module_name=mod_name,
@@ -282,20 +301,12 @@ def _extract_scanner_cvss_and_epss(data: Dict[str, Any]) -> Dict[str, Any]:
     """
     classif = _get_classification_dict(data)
 
+    info_dict = data.get("info") if isinstance(data.get("info"), dict) else {}
     raw_score = data.get("scanner_cvss_score")
     if raw_score is None:
         raw_score = data.get("cvss_score") if data.get("cvss_score") is not None else data.get("cvss-score")
     if raw_score is None:
         raw_score = classif.get("cvss-score") if classif.get("cvss-score") is not None else classif.get("cvss_score")
-
-    parsed_score: Optional[float] = None
-    if raw_score is not None:
-        try:
-            f = round(float(raw_score), 1)
-            if 0.0 <= f <= 10.0:
-                parsed_score = f
-        except (TypeError, ValueError):
-            parsed_score = None
 
     raw_vec = (
         data.get("scanner_cvss_vector")
@@ -307,8 +318,24 @@ def _extract_scanner_cvss_and_epss(data: Dict[str, Any]) -> Dict[str, Any]:
         or classif.get("cvss-vector")
         or classif.get("cvss_vector")
     )
-    vec_str = str(raw_vec).strip() if isinstance(raw_vec, str) and raw_vec.strip() else None
-    vec_check = validate_cvss_vector(vec_str) if vec_str else None
+    scanner_sev_hint = (
+        data.get("scanner_severity")
+        or data.get("source_severity")
+        or data.get("severity")
+        or info_dict.get("severity")
+    )
+    tpl_cvss = validate_scanner_published_cvss(
+        raw_score,
+        raw_vec,
+        template_id=data.get("template_id") or data.get("template-id") or (data.get("id") if "nuclei" in str(data.get("source") or "").lower() else None),
+        template_path=data.get("template_path") or data.get("template-path"),
+        template_source=data.get("template_source"),
+        template_version=data.get("template_version") or data.get("templates_version"),
+        templates_commit=data.get("templates_commit"),
+        template_signed=data.get("template_signed"),
+        scanner_severity=scanner_sev_hint,
+        source=data.get("source") or data.get("tool"),
+    )
 
     raw_epss = (
         data.get("scanner_epss_score")
@@ -351,9 +378,17 @@ def _extract_scanner_cvss_and_epss(data: Dict[str, Any]) -> Dict[str, Any]:
             parsed_perc = None
 
     return {
-        "scanner_cvss_score": parsed_score,
-        "scanner_cvss_vector": vec_str,
-        "scanner_cvss_version": vec_check["detected_version"] if vec_check and vec_check["valid"] else None,
+        "scanner_cvss_score": tpl_cvss["scanner_cvss_score"],
+        "scanner_cvss_vector": tpl_cvss["scanner_cvss_vector"],
+        "scanner_cvss_version": tpl_cvss["scanner_cvss_version"],
+        "scanner_cvss_source": tpl_cvss["scanner_cvss_source"],
+        "scanner_cvss_reference_url": tpl_cvss["scanner_cvss_reference_url"],
+        "scanner_cvss_trusted": tpl_cvss["scanner_cvss_trusted"],
+        "scanner_cvss_display_eligible": tpl_cvss["scanner_cvss_display_eligible"],
+        "scanner_cvss_validation_status": tpl_cvss["scanner_cvss_validation_status"],
+        "scanner_cvss_notes": tpl_cvss["scanner_cvss_notes"],
+        "template_id": tpl_cvss["template_id"],
+        "template_version": tpl_cvss["template_version"],
         "scanner_epss_score": parsed_epss,
         "scanner_epss_percentile": parsed_perc,
     }
@@ -426,25 +461,29 @@ def normalize_vulnerability(
     vuln_data: Dict[str, Any],
     db=None,
     is_api_asset: bool = False,
+    has_same_origin_api_prefix: bool = False,
 ) -> Dict[str, Any]:
     """
     Normalizes a Nuclei or Wapiti finding under the strict Reference-Only Policy:
       1. Extracts CVE IDs strictly from structured fields / template IDs (zero prose scraping).
-      2. Extracts CWE IDs strictly from official DB catalog, structured scanner fields, or
-         exact Wapiti 3.3.2 module mappings (zero regex guessing, zero NVD placeholders).
+      2. Extracts CWE IDs strictly from official DB catalog, structured scanner fields,
+         exact Wapiti 3.3.2 module mappings, or evidence-verified official MITRE CWE
+         definition reviews (zero regex guessing, zero NVD placeholders).
       3. Preserves scanner-reported CVSS/EPSS strictly as `scanner_*` metadata; authoritative
          `cvss_score`, `cvss_vector`, `cvss_severity`, `epss_score`, `is_cisa_kev` come
          EXCLUSIVELY from verified official PostgreSQL reference tables.
       4. Strictly separates `scanner_severity`, `cvss_severity`, `effective_severity`,
          and `severity_source` (preserving scanner severity when CVSS is unavailable).
-      5. Resolves OWASP Top 10:2025 (primary) + OWASP Top 10:2021 (historical) directly from
-         MITRE CWE v4.21 Views 1450 & 1344 (ZERO parent-child traversal), and applies OWASP
-         API Security Top 10:2023 ONLY when finding has verified API context.
+      5. Resolves OWASP Top 10:2025 (primary) + OWASP Top 10:2021 (historical) + OWASP API
+         Security Top 10:2023 (verified API context ONLY) via transparent Two-Path mapping:
+           - Path 1 (`official_cwe_mapping`): direct CWE -> OWASP (ZERO parent-child walking).
+           - Path 2 (`evidence_based_official_owasp_doc`): direct official OWASP docs + evidence.
       6. Produces ZERO fabricated CVSS/EPSS values and ZERO custom risk_priority scores.
     """
     cve_id, cve_ids = _extract_cves(vuln_data)
     cwe_id, cwe_ids, cwe_placeholders, cwe_mapping_source, cwe_review_notes = _extract_cwes(vuln_data)
     scanner_hints = _extract_scanner_cvss_and_epss(vuln_data)
+    http_ctx = extract_http_response_context(vuln_data)
 
     affected_url = str(
         vuln_data.get("affected_url")
@@ -471,6 +510,11 @@ def normalize_vulnerability(
         source_rule=str(vuln_data.get("source_rule") or vuln_data.get("id") or ""),
         source=str(vuln_data.get("source") or vuln_data.get("tool") or ""),
         confirmed_api_protocol=bool(vuln_data.get("confirmed_api_protocol")),
+        response_content_type=http_ctx["content_type"],
+        response_status_code=http_ctx["status_code"],
+        has_same_origin_api_prefix=bool(
+            has_same_origin_api_prefix or vuln_data.get("has_same_origin_api_prefix")
+        ),
     )
     is_api_ctx = api_ctx_info["is_verified_api_context"]
 
@@ -482,8 +526,12 @@ def normalize_vulnerability(
         or info_dict.get("severity")
     )
     scanner_severity = normalize_scanner_severity(raw_sev)
+    wapiti_level_val = vuln_data.get("wapiti_level")
+    if raw_sev is None and wapiti_level_val is not None:
+        _wl, _wsev = normalize_wapiti_level(wapiti_level_val)
+        wapiti_level_val = _wl
+        scanner_severity = _wsev
     tool_source_raw = str(vuln_data.get("source") or vuln_data.get("tool") or "scanner").strip()
-    tool_slug = re.sub(r"[^a-z0-9]+", "_", tool_source_raw.lower()).strip("_") or "scanner"
 
     # 2. Query PostgreSQL official VulnerabilityCatalog when CVE exists
     catalog_row = None
@@ -499,22 +547,115 @@ def normalize_vulnerability(
         except Exception:
             catalog_row = None
 
-    # Merge official verified CWEs from PostgreSQL catalog (NVD/MITRE takes precedence over scanner)
-    if catalog_row and catalog_row.cwe_status == "VERIFIED":
-        official_cwes = list(catalog_row.cwe_ids or ([catalog_row.cwe_id] if catalog_row.cwe_id else []))
-        merged_cwes: List[str] = []
-        for c in official_cwes + cwe_ids:
-            norm = normalize_cwe_id(c)
-            if norm and norm not in merged_cwes:
-                merged_cwes.append(norm)
+    # Preserve original raw scanner CWEs strictly separated from review-derived CWEs
+    # (prevents idempotent second-pass normalization from merging review CWEs back into scanner_cwe_ids)
+    if isinstance(vuln_data.get("scanner_cwe_ids"), list):
+        scanner_cwe_ids: List[str] = [
+            norm for c in vuln_data["scanner_cwe_ids"] if (norm := normalize_cwe_id(c))
+        ]
+    elif vuln_data.get("cwe_mapping_method") == "official_cwe_definition_review":
+        scanner_cwe_ids = []
+    else:
+        scanner_cwe_ids = list(cwe_ids)
+
+    # For CVE findings, prefer official NVD/MITRE CWEs from catalog (do NOT blindly merge
+    # unverified scanner CWEs into official CVE CWEs). For already-reviewed non-CVE dicts,
+    # re-evaluate cleanly from raw scanner CWEs + evidence review (fully idempotent).
+    if vuln_data.get("cwe_mapping_method") == "official_cwe_definition_review" and not cve_id:
+        candidate_cwes: List[str] = list(scanner_cwe_ids)
+        cwe_mapping_source = "scanner_classification" if scanner_cwe_ids else None
+    else:
+        candidate_cwes = list(cwe_ids)
+    if catalog_row and catalog_row.cve_id and catalog_row.cwe_status == "VERIFIED":
+        official_cwes = [
+            norm for c in (catalog_row.cwe_ids or ([catalog_row.cwe_id] if catalog_row.cwe_id else []))
+            if (norm := normalize_cwe_id(c))
+        ]
         if official_cwes:
-            cwe_ids = merged_cwes
-            cwe_id = cwe_ids[0] if cwe_ids else None
+            candidate_cwes = official_cwes
             cwe_mapping_source = "official_cve_catalog"
         if catalog_row.nvd_cwe_placeholders:
             for ph in catalog_row.nvd_cwe_placeholders:
                 if ph not in cwe_placeholders:
                     cwe_placeholders.append(ph)
+
+    # Ensure any candidate CWE not in the local bundled lexicon is resolved via DB/MITRE API
+    if db is not None and candidate_cwes:
+        allow_remote_cwe = os.getenv("AUTO_CVE_ENRICHMENT", "true").lower() not in ("false", "0", "no")
+        for cand_cid in candidate_cwes:
+            if cand_cid not in CWE_CATALOG:
+                try:
+                    from core.enrichment_service import ensure_cwe_definition
+
+                    ensure_cwe_definition(db, cand_cid, fetch_remote=allow_remote_cwe)
+                except Exception:
+                    pass
+
+    cwe_context_text = " ".join(
+        str(part).strip()
+        for part in (
+            vuln_data.get("title"),
+            info_dict.get("name"),
+            vuln_data.get("description"),
+            info_dict.get("description"),
+            catalog_row.description if catalog_row else None,
+            catalog_row.title if catalog_row else None,
+        )
+        if part and str(part).strip()
+    )
+
+    # Apply official MITRE CWE MappingNotes.Usage policy uniformly across ALL CWEs
+    cwe_policy = evaluate_cwe_mapping_policy(
+        candidate_cwes,
+        mapping_source=cwe_mapping_source,
+        approved_review_cwes=(
+            set(WAPITI_CWE_REVIEW_NOTES.keys())
+            if str(cwe_mapping_source or "").startswith("wapiti_")
+            else None
+        ),
+        trust_allowed_with_review=(cwe_mapping_source == "official_cve_catalog"),
+        extra_review_notes=cwe_review_notes,
+        context_text=cwe_context_text,
+        mapping_method=cwe_mapping_source,
+    )
+    cwe_ids = list(cwe_policy["approved_cwe_ids"])
+    cwe_id = cwe_policy["cwe_id"]
+    cwe_status = cwe_policy["cwe_status"]
+    cwe_mapping_usage = cwe_policy["cwe_mapping_usage"]
+    cwe_mapping_method = cwe_policy.get("cwe_mapping_method") or cwe_mapping_source
+    cwe_review_notes = list(cwe_policy["cwe_review_notes"])
+    cwe_assessments = list(cwe_policy["cwe_assessments"])
+    csp_violation_types: List[str] = list(vuln_data.get("csp_violation_types") or [])
+
+    # Evidence-based official MITRE CWE definition review for non-CVE findings
+    # without an approved direct CWE (e.g., git-config -> CWE-527, wildcard CSP -> CWE-942,
+    # verified sensitive session cookies -> CWE-614/1004/1275, nginx-eol -> CWE-1104).
+    if not cve_id and not cwe_ids:
+        def_review = evaluate_official_cwe_definition_review(vuln_data)
+        if def_review:
+            if def_review.get("csp_violation_types"):
+                csp_violation_types = list(def_review["csp_violation_types"])
+            for note in (def_review.get("cwe_review_notes") or []):
+                if note and note not in cwe_review_notes:
+                    cwe_review_notes.append(note)
+            for assess_item in (def_review.get("cwe_assessments") or []):
+                cwe_assessments.append(assess_item)
+
+            if def_review.get("approved_cwe_ids"):
+                cwe_ids = list(def_review["approved_cwe_ids"])
+                cwe_id = def_review["cwe_id"]
+                cwe_status = "VERIFIED"
+                cwe_mapping_usage = def_review.get("cwe_mapping_usage") or "Allowed"
+                cwe_mapping_source = def_review.get("cwe_mapping_source") or "official_cwe_definition_review"
+                cwe_mapping_method = def_review.get("cwe_mapping_method") or "official_cwe_definition_review"
+            elif cwe_status not in ("DISCOURAGED", "PROHIBITED") and def_review.get("cwe_status"):
+                cwe_status = def_review["cwe_status"]
+                if def_review.get("cwe_mapping_usage"):
+                    cwe_mapping_usage = def_review["cwe_mapping_usage"]
+                if def_review.get("cwe_mapping_source"):
+                    cwe_mapping_source = def_review["cwe_mapping_source"]
+                if def_review.get("cwe_mapping_method"):
+                    cwe_mapping_method = def_review["cwe_mapping_method"]
 
     # Lookup MITRE CWE metadata (DB first, then bundled official MITRE CWE v4.21 dataset)
     cwe_meta = None
@@ -538,14 +679,17 @@ def normalize_vulnerability(
     if cwe_meta is None and cwe_id:
         cwe_meta = get_cwe_metadata(cwe_id)
 
-    if cwe_id:
-        cwe_status = "VERIFIED" if cwe_meta else "PARTIAL"
-    elif cve_id and (catalog_row is None or catalog_row.enrichment_status in ("PENDING", "pending")):
+    if cwe_status == "PARTIAL" and cwe_meta:
+        cwe_status = "VERIFIED"
+    elif cwe_status == "UNAVAILABLE" and cve_id and (
+        catalog_row is None or catalog_row.enrichment_status in ("PENDING", "pending")
+    ):
         cwe_status = "PENDING"
-    else:
-        cwe_status = "UNAVAILABLE"
 
-    # 3. Official Published CVSS ONLY (NEVER from scanner hints, NEVER from CWE defaults)
+    # 3. Official Published Reference CVSS ONLY (NEVER from scanner hints, NEVER from CWE defaults).
+    # Note: Per FIRST CVSS FAQ, CVSS does not strictly require a CVE ID; if published official
+    # reference assessments (`reference_cvss_assessments`) exist on a non-CVE finding, validate
+    # them via `select_preferred_cvss_assessment` without ever promoting Scanner-Published CVSS.
     cvss_score: Optional[float] = None
     cvss_vector: Optional[str] = None
     cvss_version: Optional[str] = None
@@ -555,10 +699,11 @@ def normalize_vulnerability(
     cvss_reference_url: Optional[str] = None
     cvss_last_modified: Optional[str] = None
     cvss_assessments: List[Dict[str, Any]] = []
+    non_cve_ref_conflict = False
+    non_cve_ref_div = False
+    non_cve_ref_div_details: List[str] = []
 
-    if not cve_id:
-        cvss_status = "UNAVAILABLE"
-    elif catalog_row is not None and catalog_row.cvss_status in ("VERIFIED", "CONFLICT"):
+    if catalog_row is not None and catalog_row.cvss_status in ("VERIFIED", "STALE", "CONFLICT"):
         cvss_score = catalog_row.cvss_score
         cvss_vector = catalog_row.cvss_vector
         cvss_version = catalog_row.cvss_version
@@ -573,17 +718,48 @@ def normalize_vulnerability(
         cvss_status = "NOT_APPLICABLE"
     elif catalog_row is not None and catalog_row.cvss_status in ("UNAVAILABLE", "NOT_APPLICABLE"):
         cvss_status = catalog_row.cvss_status
+    elif not cve_id:
+        ext_ref_assessments = vuln_data.get("reference_cvss_assessments")
+        if isinstance(ext_ref_assessments, list) and ext_ref_assessments:
+            ref_sel = select_preferred_cvss_assessment(ext_ref_assessments)
+            cvss_assessments = list(ref_sel["assessments"])
+            cvss_status = ref_sel["cvss_status"]
+            non_cve_ref_conflict = bool(ref_sel["has_internal_conflict"])
+            non_cve_ref_div = bool(ref_sel["has_source_divergence"])
+            non_cve_ref_div_details = list(ref_sel["source_divergence_details"])
+            sel_a = ref_sel.get("selected")
+            if sel_a is not None and not non_cve_ref_conflict:
+                cvss_score = sel_a.get("cvss_score")
+                cvss_vector = sel_a.get("cvss_vector")
+                cvss_version = sel_a.get("cvss_version")
+                cvss_severity = sel_a.get("cvss_severity")
+                cvss_source = sel_a.get("cvss_source")
+                cvss_source_type = sel_a.get("cvss_source_type")
+                cvss_reference_url = sel_a.get("cvss_reference_url")
+                cvss_last_modified = sel_a.get("cvss_last_modified")
+        else:
+            cvss_status = "UNAVAILABLE"
     else:
         cvss_status = "PENDING"
 
     # 4. Effective Severity Separation
-    if cvss_status == "VERIFIED" and cvss_severity:
-        effective_severity = cvss_severity.upper()
-        src_tag = (cvss_source or "official").replace(" ", "_")
-        severity_source = f"official_cvss_v{cvss_version or '3.1'}_{src_tag}"
-    else:
-        effective_severity = scanner_severity
-        severity_source = f"scanner_{tool_slug}"
+    _cvss_prov = (
+        (catalog_row.source_provenance or {}).get("cvss", {})
+        if catalog_row is not None and isinstance(catalog_row.source_provenance, dict)
+        else {}
+    )
+    _eff = resolve_effective_severity(
+        scanner_severity=scanner_severity,
+        tool_source=tool_source_raw,
+        cvss_status=cvss_status,
+        cvss_severity=cvss_severity,
+        cvss_version=cvss_version,
+        cvss_source=cvss_source,
+        has_internal_conflict=bool(_cvss_prov.get("has_internal_conflict", False)),
+    )
+    effective_severity = _eff["effective_severity"]
+    severity_source = _eff["severity_source"]
+    cvss_is_stale = _eff["cvss_is_stale"]
 
     # 5. Official CISA KEV (Tri-State: True / False / None)
     is_cisa_kev, kev_status, cisa_meta = _check_cisa_kev_db(cve_id, db=db)
@@ -598,15 +774,30 @@ def normalize_vulnerability(
                 "action": catalog_row.standard_remediation,
             }
 
-    # If KEV lists official CWEs and finding had no CWE yet, attach KEV's official CWE
+    # If KEV lists official CWEs and finding had no approved CWE yet, evaluate KEV's official CWE
     if is_cisa_kev is True and cisa_meta and not cwe_id and cisa_meta.get("cwe_ids"):
-        kev_cwes = [normalize_cwe_id(c) for c in cisa_meta["cwe_ids"]]
-        kev_cwes = [c for c in kev_cwes if c]
-        if kev_cwes:
-            cwe_ids = kev_cwes
-            cwe_id = kev_cwes[0]
-            cwe_status = "VERIFIED"
+        kev_ctx = " ".join(
+            str(x).strip()
+            for x in (cwe_context_text, cisa_meta.get("name"), cisa_meta.get("product"))
+            if x and str(x).strip()
+        )
+        kev_policy = evaluate_cwe_mapping_policy(
+            cisa_meta["cwe_ids"],
+            mapping_source="cisa_kev_official",
+            trust_allowed_with_review=True,
+            extra_review_notes=cwe_review_notes,
+            context_text=kev_ctx,
+            mapping_method="cisa_kev_official",
+        )
+        if kev_policy["approved_cwe_ids"]:
+            cwe_ids = list(kev_policy["approved_cwe_ids"])
+            cwe_id = kev_policy["cwe_id"]
+            cwe_status = kev_policy["cwe_status"]
             cwe_mapping_source = "cisa_kev_official"
+            cwe_mapping_method = "cisa_kev_official"
+            cwe_mapping_usage = kev_policy["cwe_mapping_usage"]
+            cwe_review_notes = list(kev_policy["cwe_review_notes"])
+            cwe_assessments = list(kev_policy["cwe_assessments"])
             cwe_meta = get_cwe_metadata(cwe_id)
 
     # 6. Official FIRST.org EPSS (ONLY from verified PostgreSQL catalog — NEVER from Nuclei template)
@@ -625,10 +816,9 @@ def normalize_vulnerability(
     else:
         epss_status = "PENDING"
 
-    # 7. Exact Official OWASP Mapping (Web 2025 primary + Web 2021 historical + API 2023 context-gated)
-    owasp_res = resolve_owasp_for_cwes(cwe_ids, is_api_context=is_api_ctx)
-
-    # 8. Title, Description, Remediation (preserve scanner content cleanly)
+    # 7. Title, Description, Remediation & Finding Category (computed BEFORE OWASP so
+    #    technology/informational detections stay NOT_APPLICABLE while real vulnerabilities
+    #    receive accurate Two-Path OWASP and UNMAPPED vs NOT_APPLICABLE status separation)
     title = (
         vuln_data.get("title")
         or info_dict.get("name")
@@ -656,24 +846,74 @@ def normalize_vulnerability(
         or ""
     )
 
-    # 9. Overall Enrichment Status (Explicit State Model)
-    if not cve_id:
-        enrichment_status = "NOT_APPLICABLE"
-        enrichment_source = cwe_mapping_source or "scanner_only"
-    elif catalog_row is not None and catalog_row.enrichment_status in (
-        "VERIFIED",
-        "PARTIAL",
-        "REJECTED",
-        "CONFLICT",
-        "STALE",
-        "ERROR",
-        "UNAVAILABLE",
+    finding_category = classify_finding_category(
+        title=title,
+        source_rule=str(vuln_data.get("source_rule") or vuln_data.get("template_id") or vuln_data.get("id") or ""),
+        scanner_severity=scanner_severity,
+        tags=tags_list,
+        cve_id=cve_id,
+        cwe_id=cwe_id,
+    )
+
+    # Distinguish real unmapped vulnerabilities (UNMAPPED) from non-vulnerability detections (UNAVAILABLE)
+    if not cwe_ids and cwe_status == "UNAVAILABLE" and not cve_id and finding_category == "vulnerability":
+        cwe_status = "UNMAPPED"
+
+    # 8. Two-Path Official OWASP Mapping (Path 1 direct CWE + Path 2 evidence-based official docs)
+    owasp_res = resolve_evidence_based_owasp(
+        vuln_data,
+        cwe_ids,
+        is_api_context=is_api_ctx,
+        finding_category=finding_category,
+    )
+    if catalog_row is not None and catalog_row.enrichment_status in ("REJECTED", "QUARANTINED_TEST"):
+        owasp_res["owasp_status"] = "NOT_APPLICABLE"
+    elif (
+        cve_id
+        and owasp_res["owasp_status"] != "VERIFIED"
+        and (catalog_row is None or catalog_row.enrichment_status in ("PENDING", "pending"))
     ):
-        enrichment_status = catalog_row.enrichment_status
-        enrichment_source = catalog_row.enrichment_source
+        owasp_res["owasp_status"] = "PENDING"
+
+    # 9. Explicit Per-Standard (`cve_status`) & Overall Enrichment Status Model
+    if cve_id:
+        if catalog_row is not None and catalog_row.enrichment_status in (
+            "VERIFIED",
+            "PARTIAL",
+            "REJECTED",
+            "CONFLICT",
+            "STALE",
+            "ERROR",
+            "UNAVAILABLE",
+            "QUARANTINED_TEST",
+        ):
+            cve_status = catalog_row.enrichment_status
+            enrichment_status = catalog_row.enrichment_status
+            enrichment_source = catalog_row.enrichment_source
+        else:
+            cve_status = "PENDING"
+            enrichment_status = "PENDING"
+            enrichment_source = "cisa_kev_local" if is_cisa_kev is True else "awaiting_official_sync"
     else:
-        enrichment_status = "PENDING"
-        enrichment_source = "cisa_kev_local" if is_cisa_kev is True else "awaiting_official_sync"
+        cve_status = "NOT_APPLICABLE"
+        if finding_category in ("technology_detection", "informational"):
+            enrichment_status = "NOT_APPLICABLE"
+            enrichment_source = "scanner_observation"
+        else:
+            ow_st = owasp_res["owasp_status"]
+            if cwe_status == "VERIFIED" and ow_st == "VERIFIED":
+                enrichment_status = "VERIFIED"
+            elif cwe_status in ("VERIFIED", "PARTIAL") or ow_st == "VERIFIED":
+                enrichment_status = "PARTIAL"
+            elif cwe_status in ("DISCOURAGED", "NEEDS_REVIEW", "PROHIBITED"):
+                enrichment_status = cwe_status
+            else:
+                enrichment_status = "UNMAPPED"
+            src_parts: List[str] = []
+            for sp in (cwe_mapping_source, owasp_res.get("owasp_mapping_source")):
+                if sp and sp not in src_parts:
+                    src_parts.append(sp)
+            enrichment_source = "+".join(src_parts) if src_parts else "scanner_only"
 
     fingerprint = generate_finding_fingerprint(
         affected_url=affected_url,
@@ -682,25 +922,22 @@ def normalize_vulnerability(
         cve_id=cve_id,
     )
 
-    finding_category = classify_finding_category(
-        title=title,
-        source_rule=str(vuln_data.get("source_rule") or vuln_data.get("id") or ""),
-        scanner_severity=scanner_severity,
-        tags=tags_list,
-        cve_id=cve_id,
-        cwe_id=cwe_id,
-    )
-
     cvss_prov = (catalog_row.source_provenance or {}).get("cvss", {}) if catalog_row and isinstance(catalog_row.source_provenance, dict) else {}
 
     return {
         "cve_id": cve_id,
         "cve_ids": cve_ids,
+        "cve_status": cve_status,
         "cwe_id": cwe_id,
         "cwe_ids": cwe_ids,
+        "scanner_cwe_ids": scanner_cwe_ids,
         "cwe_status": cwe_status,
+        "cwe_mapping_usage": cwe_mapping_usage,
         "cwe_mapping_source": cwe_mapping_source,
+        "cwe_mapping_method": cwe_mapping_method,
         "cwe_review_notes": cwe_review_notes,
+        "cwe_assessments": cwe_assessments,
+        "csp_violation_types": csp_violation_types,
         "nvd_cwe_placeholders": cwe_placeholders,
         "finding_category": finding_category,
         # Official CVSS fields (NULL/UNAVAILABLE when not officially verified)
@@ -714,13 +951,20 @@ def normalize_vulnerability(
         "cvss_last_modified": cvss_last_modified,
         "cvss_status": cvss_status,
         "cvss_assessments": cvss_assessments,
-        "has_internal_conflict": bool(cvss_prov.get("has_internal_conflict", False)),
-        "has_source_divergence": bool(cvss_prov.get("has_source_divergence", False)),
-        "source_divergence_details": list(cvss_prov.get("source_divergence_details") or []),
-        # Non-authoritative scanner hints preserved separately
+        "has_internal_conflict": bool(cvss_prov.get("has_internal_conflict", False) or non_cve_ref_conflict),
+        "has_source_divergence": bool(cvss_prov.get("has_source_divergence", False) or non_cve_ref_div),
+        "source_divergence_details": list(cvss_prov.get("source_divergence_details") or non_cve_ref_div_details),
+        # Non-authoritative Scanner-Published CVSS preserved strictly separated from Reference CVSS
         "scanner_cvss_score": scanner_hints["scanner_cvss_score"],
         "scanner_cvss_vector": scanner_hints["scanner_cvss_vector"],
         "scanner_cvss_version": scanner_hints["scanner_cvss_version"],
+        "scanner_cvss_source": scanner_hints["scanner_cvss_source"],
+        "scanner_cvss_reference_url": scanner_hints["scanner_cvss_reference_url"],
+        "scanner_cvss_trusted": scanner_hints["scanner_cvss_trusted"],
+        "scanner_cvss_display_eligible": scanner_hints["scanner_cvss_display_eligible"],
+        "scanner_cvss_validation_status": scanner_hints["scanner_cvss_validation_status"],
+        "template_id": scanner_hints["template_id"],
+        "template_version": scanner_hints["template_version"],
         "scanner_epss_score": scanner_hints["scanner_epss_score"],
         "scanner_epss_percentile": scanner_hints["scanner_epss_percentile"],
         # Strict Severity Separation
@@ -728,6 +972,8 @@ def normalize_vulnerability(
         "effective_severity": effective_severity,
         "severity": effective_severity,
         "severity_source": severity_source,
+        "cvss_is_stale": cvss_is_stale,
+        "wapiti_level": wapiti_level_val,
         "is_api_context": is_api_ctx,
         "api_context_basis": api_ctx_info["context_basis"],
         "api_heuristic_hint_only": api_ctx_info["heuristic_hint_only"],
@@ -740,6 +986,7 @@ def normalize_vulnerability(
         "owasp_mappings_detail": owasp_res["owasp_mappings_detail"],
         "owasp_mapping_version": owasp_res["owasp_mapping_version"],
         "owasp_mapping_source": owasp_res["owasp_mapping_source"],
+        "owasp_mapping_method": owasp_res.get("owasp_mapping_method"),
         "owasp_status": owasp_res["owasp_status"],
         # Official CISA KEV (Tri-State)
         "is_cisa_kev": is_cisa_kev,
@@ -765,3 +1012,94 @@ def normalize_vulnerability(
         "fingerprint": fingerprint,
         "affected_url": affected_url,
     }
+
+
+def compute_operational_finding_stats(items: Any) -> Dict[str, Any]:
+    """
+    Single shared operational statistics over serialized finding dicts.
+    - QUARANTINED_TEST findings are excluded from every operational counter.
+    - Splits actual vulnerabilities / technology detections / informational findings.
+    - CVSS coverage is computed strictly over actual vulnerabilities.
+    - Missing severity is counted as UNKNOWN, never folded into informational.
+    """
+    sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "none": 0, "informational": 0, "unknown": 0}
+    vuln = tech = info = quarantined = unknown_sev = with_cvss = stale_cvss = 0
+    operational = 0
+    for item in items or []:
+        if str(item.get("enrichment_status") or "").upper() == "QUARANTINED_TEST":
+            quarantined += 1
+            continue
+        operational += 1
+        cat = item.get("finding_category")
+        if not cat:
+            cat = classify_finding_category(
+                title=item.get("title"),
+                source_rule=item.get("source_rule") or item.get("id"),
+                scanner_severity=item.get("scanner_severity") or item.get("severity"),
+                tags=item.get("tags") if isinstance(item.get("tags"), list) else [],
+                cve_id=item.get("cve_id"),
+                cwe_id=item.get("cwe_id"),
+            )
+            item["finding_category"] = cat
+        s = str(item.get("effective_severity") or item.get("severity") or "unknown").strip().lower()
+        if s == "info":
+            s = "informational"
+        s = s if s in sev_counts else "unknown"
+        sev_counts[s] += 1
+        if s == "unknown":
+            unknown_sev += 1
+        if cat == "technology_detection":
+            tech += 1
+        elif cat == "informational":
+            info += 1
+        else:
+            vuln += 1
+            _cs = str(item.get("cvss_status") or "").upper()
+            if item.get("cvss_score") is not None:
+                if _cs == "VERIFIED":
+                    with_cvss += 1
+                elif _cs == "STALE":
+                    stale_cvss += 1
+    return {
+        "vulnerability_count": vuln,
+        "technology_detection_count": tech,
+        "informational_count": info,
+        "unknown_severity_count": unknown_sev,
+        "vulnerabilities_with_verified_cvss_count": with_cvss,
+        "vulnerabilities_without_verified_cvss_count": vuln - with_cvss,
+        "vulnerabilities_with_stale_cvss_count": stale_cvss,
+        "cvss_coverage_percentage": round(with_cvss * 100.0 / vuln, 2) if vuln else 0.0,
+        "quarantined_test_count": quarantined,
+        "total_observations": operational,
+        "severity_counts": sev_counts,
+    }
+
+
+def compute_scan_stats_from_db(db: Any, scan_id: str) -> Dict[str, Any]:
+    """Operational stats for one scan computed from PostgreSQL rows (shared implementation)."""
+    from models import VulnerabilityCatalog, VulnerabilityFindings
+
+    rows = (
+        db.query(VulnerabilityFindings, VulnerabilityCatalog)
+        .outerjoin(VulnerabilityCatalog, VulnerabilityFindings.catalog_id == VulnerabilityCatalog.id)
+        .filter(VulnerabilityFindings.scan_id == scan_id)
+        .all()
+    )
+    items: List[Dict[str, Any]] = []
+    for f, c in rows:
+        raw = f.raw_output if isinstance(f.raw_output, dict) else {}
+        items.append({
+            "title": raw.get("title"),
+            "id": raw.get("id"),
+            "source_rule": raw.get("source_rule"),
+            "tags": raw.get("tags"),
+            "finding_category": raw.get("finding_category"),
+            "scanner_severity": f.scanner_severity,
+            "effective_severity": f.effective_severity or f.severity,
+            "enrichment_status": c.enrichment_status if c else None,
+            "cve_id": c.cve_id if c else None,
+            "cwe_id": c.cwe_id if c else None,
+            "cvss_status": c.cvss_status if c else None,
+            "cvss_score": c.cvss_score if c else None,
+        })
+    return compute_operational_finding_stats(items)

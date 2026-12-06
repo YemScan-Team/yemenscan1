@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 from typing import List, Dict, Any, Tuple, Optional, Set
 import yaml
 
+from core.cvss_validator import normalize_nuclei_severity, validate_scanner_published_cvss
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NUCLEI_TEMPLATES_DIR = os.path.join(BASE_DIR, "nuclei_templates")
 NUCLEI_TEMPLATES_OFFICIAL_DIR = os.path.join(BASE_DIR, "nuclei_templates_official")
@@ -225,8 +226,12 @@ def parse_nuclei_json_output(
                     cwe_ids = [c.strip().upper() for c in raw_cwe.split(",") if c.strip()]
                 cwe_id = cwe_ids[0] if cwe_ids else None
 
-                raw_score = classification.get("cvss-score") or classification.get("cvss_score")
-                if raw_score is not None:
+                raw_score = (
+                    classification.get("cvss-score")
+                    if classification.get("cvss-score") is not None
+                    else classification.get("cvss_score")
+                )
+                if raw_score is not None and not isinstance(raw_score, bool):
                     try:
                         scanner_cvss_score = float(raw_score)
                     except (ValueError, TypeError):
@@ -262,17 +267,32 @@ def parse_nuclei_json_output(
             elif isinstance(raw_refs, str) and raw_refs.strip():
                 ref_list = [raw_refs.strip()]
 
-            raw_sev_str = str(info.get("severity", "info")).strip().upper()
-            severity = "INFORMATIONAL" if raw_sev_str == "INFO" else raw_sev_str
+            severity = normalize_nuclei_severity(info.get("severity"))
             title = str(info.get("name") or template_id).strip()
             description = str(info.get("description", "")).strip()
             remediation = str(info.get("remediation", "")).strip()
             tags = info.get("tags", [])
             tags_list = tags if isinstance(tags, list) else [str(t).strip() for t in str(tags).split(",") if str(t).strip()]
 
+            template_path = record.get("template-path") or record.get("template_path")
+            tpl_cvss_check = validate_scanner_published_cvss(
+                scanner_cvss_score,
+                scanner_cvss_vector,
+                template_id=template_id,
+                template_path=template_path,
+                template_source="official-nuclei-templates",
+                template_version=NUCLEI_TEMPLATES_VERSION,
+                templates_commit=NUCLEI_TEMPLATES_COMMIT,
+                template_signed=True,
+                scanner_severity=severity,
+                source="nuclei",
+            )
+
             item = {
                 "id": template_id,
                 "template_id": template_id,
+                "template_path": template_path,
+                "template_version": NUCLEI_TEMPLATES_VERSION,
                 "title": title,
                 "name": title,
                 "severity": severity,
@@ -299,8 +319,14 @@ def parse_nuclei_json_output(
                 "cve_ids": cve_ids,
                 "cwe_id": cwe_id,
                 "cwe_ids": cwe_ids,
-                "scanner_cvss_score": scanner_cvss_score,
-                "scanner_cvss_vector": scanner_cvss_vector,
+                "scanner_cvss_score": tpl_cvss_check["scanner_cvss_score"],
+                "scanner_cvss_vector": tpl_cvss_check["scanner_cvss_vector"],
+                "scanner_cvss_version": tpl_cvss_check["scanner_cvss_version"],
+                "scanner_cvss_source": tpl_cvss_check["scanner_cvss_source"],
+                "scanner_cvss_reference_url": tpl_cvss_check["scanner_cvss_reference_url"],
+                "scanner_cvss_trusted": tpl_cvss_check["scanner_cvss_trusted"],
+                "scanner_cvss_display_eligible": tpl_cvss_check["scanner_cvss_display_eligible"],
+                "scanner_cvss_validation_status": tpl_cvss_check["scanner_cvss_validation_status"],
                 "scanner_epss_score": scanner_epss_score,
                 "scanner_epss_percentile": scanner_epss_percentile,
             }
@@ -358,7 +384,7 @@ def get_nuclei_templates_info() -> List[Dict[str, Any]]:
                             templates.append({
                                 "id": data.get("id", f),
                                 "name": info.get("name", f),
-                                "severity": info.get("severity", "info").upper(),
+                                "severity": normalize_nuclei_severity(info.get("severity")),
                                 "author": info.get("author", "YemenScan"),
                                 "description": info.get("description", ""),
                                 "category": rel_category,

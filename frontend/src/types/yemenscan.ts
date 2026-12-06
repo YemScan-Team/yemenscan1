@@ -3,7 +3,7 @@
  * Strict TypeScript interfaces matching backend models and API contracts.
  */
 
-export type SeverityLevel = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO';
+export type SeverityLevel = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFORMATIONAL' | 'INFO' | 'NONE' | 'UNKNOWN';
 
 export type ReportType = 'executive' | 'technical';
 
@@ -22,6 +22,9 @@ export interface SeveritySummary {
   medium: number;
   low: number;
   info: number;
+  informational?: number;
+  unknown?: number;
+  none?: number;
 }
 
 export interface ScanStats {
@@ -146,6 +149,19 @@ export interface VulnerabilityItem {
   cvss_status?: string | null;
   has_source_divergence?: boolean | null;
   has_internal_conflict?: boolean | null;
+  internal_conflict_details?: string[] | null;
+  cvss_is_stale?: boolean | null;
+  scanner_cvss_score?: number | null;
+  scanner_cvss_vector?: string | null;
+  scanner_cvss_version?: string | null;
+  scanner_cvss_source?: string | null;
+  scanner_cvss_reference_url?: string | null;
+  scanner_cvss_trusted?: boolean | null;
+  scanner_cvss_display_eligible?: boolean | null;
+  scanner_cvss_validation_status?: string | null;
+  template_id?: string | null;
+  template_version?: string | null;
+  wapiti_level?: number | null;
   scanner_severity?: string | null;
   effective_severity?: string | null;
   severity_source?: string | null;
@@ -177,6 +193,12 @@ export interface VulnerabilitiesResponse {
   vulnerability_count?: number;
   technology_detection_count?: number;
   informational_count?: number;
+  unknown_severity_count?: number;
+  vulnerabilities_with_verified_cvss_count?: number;
+  vulnerabilities_without_verified_cvss_count?: number;
+  vulnerabilities_with_stale_cvss_count?: number;
+  cvss_coverage_percentage?: number;
+  quarantined_test_count?: number;
   total_observations?: number;
   vulnerabilities: VulnerabilityItem[];
   data?: VulnerabilityItem[];

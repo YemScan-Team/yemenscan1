@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 import core.cwe_owasp_kb as cwe_kb
 from core.cvss_validator import (
     CVSS_SELECTION_POLICY,
+    resolve_effective_severity,
     select_preferred_cvss_assessment,
 )
 from core.fs_utils import atomic_write_json
@@ -35,6 +36,8 @@ from core.cwe_owasp_kb import (
     CWE_CONTENT_DATE,
     CWE_CONTENT_VERSION,
     REFERENCE_METADATA,
+    cache_cwe_metadata_in_memory,
+    evaluate_cwe_mapping_policy,
     get_cwe_metadata,
     normalize_cwe_id,
     resolve_owasp_for_cwes,
@@ -520,29 +523,23 @@ def sync_official_cwe_owasp_dataset(
                         "owasp_2021": list(owasp_2021_map.get(cid) or []),
                         "owasp_api_2023": list(owasp_api_map.get(cid) or []),
                     }
-            # Fallback for category/deprecated entries (e.g., CWE-2, CWE-16, CWE-100, CWE-388)
+            # Per-ID fallback via `fetch_mitre_cwe` so a chunk containing a MITRE Category
+            # (e.g. CWE-19, CWE-16) never drops valid Weaknesses in the same 25-ID batch
             for cid in chunk:
                 if cid in found_in_chunk:
                     continue
-                cnum = cid.split("-")[1]
-                r_c = requests.get(
-                    f"https://cwe-api.mitre.org/api/v1/cwe/category/{cnum}",
-                    headers=headers,
-                    timeout=timeout,
-                )
-                if r_c.status_code == 200 and (r_c.json().get("Categories") or []):
-                    cat_obj = r_c.json()["Categories"][0]
-                    mn = cat_obj.get("MappingNotes") or {}
+                single = fetch_mitre_cwe(cid, timeout=timeout)
+                if single:
                     weaknesses[cid] = {
                         "cwe_id": cid,
-                        "name": str(cat_obj.get("Name") or cid),
-                        "abstraction": "Category",
-                        "status": cat_obj.get("Status"),
-                        "description": re.sub(r"\s+", " ", str(cat_obj.get("Summary") or "")).strip() or None,
-                        "mapping_usage": mn.get("Usage") or "Prohibited",
-                        "mapping_rationale": mn.get("Rationale"),
-                        "remediation": None,
-                        "source_url": f"https://cwe.mitre.org/data/definitions/{cnum}.html",
+                        "name": single["name"],
+                        "abstraction": single.get("abstraction"),
+                        "status": single.get("status"),
+                        "description": single.get("description"),
+                        "mapping_usage": single.get("mapping_usage"),
+                        "mapping_rationale": single.get("mapping_rationale"),
+                        "remediation": single.get("remediation"),
+                        "source_url": single.get("source_url"),
                         "owasp_2025": list(owasp_2025_map.get(cid) or []),
                         "owasp_2021": list(owasp_2021_map.get(cid) or []),
                         "owasp_api_2023": list(owasp_api_map.get(cid) or []),
@@ -648,7 +645,7 @@ def ensure_cwe_definition(
 
     row = db.query(CWEDefinition).filter(CWEDefinition.cwe_id == norm_cwe).first()
     if row:
-        return {
+        result = {
             "cwe_id": row.cwe_id,
             "name": row.name,
             "description": row.description,
@@ -664,6 +661,8 @@ def ensure_cwe_definition(
             "source_url": row.source_url,
             "source": row.source,
         }
+        cache_cwe_metadata_in_memory(result)
+        return result
 
     kb_meta = get_cwe_metadata(norm_cwe)
     if kb_meta:
@@ -1174,16 +1173,12 @@ def _refresh_scan_stats_summary(db: Session, scan_ids: Set[str]) -> None:
         sess = db.query(ScanSessions).filter(ScanSessions.scan_id == sid).first()
         if not sess:
             continue
-        findings = db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == sid).all()
-        sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "none": 0, "informational": 0, "unknown": 0}
-        for f in findings:
-            s = str(f.effective_severity or f.severity or "unknown").strip().lower()
-            if s == "info":
-                s = "informational"
-            sev_counts[s if s in sev_counts else "unknown"] += 1
+        from core.vuln_normalizer import compute_scan_stats_from_db
+
+        stats = compute_scan_stats_from_db(db, sid)
         summary = dict(sess.stats_summary or {})
-        summary["total_vulnerabilities"] = len(findings)
-        summary["severity_counts"] = sev_counts
+        summary.update(stats)
+        summary["total_vulnerabilities"] = stats["vulnerability_count"]
         summary["last_enriched_at"] = datetime.now(timezone.utc).isoformat()
         sess.stats_summary = summary
 
@@ -1224,18 +1219,20 @@ def _recalibrate_linked_findings(
         affected_scan_ids.add(f.scan_id)
         # Only recalibrate effective_severity when this catalog is the finding's primary catalog
         if f.catalog_id == cat.id and f.status in ("open", "confirmed"):
-            if cat.cvss_status == "VERIFIED" and cat.cvss_severity:
-                f.effective_severity = cat.cvss_severity.upper()
-                f.severity = cat.cvss_severity.lower()
-                src_tag = (cat.cvss_source or "official").replace(" ", "_")
-                f.severity_source = f"official_cvss_v{cat.cvss_version or '3.1'}_{src_tag}"
-            else:
-                # Preserve original scanner severity when CVSS is unavailable/rejected/conflicted
-                base_scan_sev = (f.scanner_severity or f.severity or "UNKNOWN").upper()
-                f.effective_severity = base_scan_sev
-                f.severity = base_scan_sev.lower()
-                tool_slug = re.sub(r"[^a-z0-9]+", "_", (f.source or "scanner").lower()).strip("_") or "scanner"
-                f.severity_source = f"scanner_{tool_slug}"
+            _prov_cvss = (cat.source_provenance or {}).get("cvss", {}) if isinstance(cat.source_provenance, dict) else {}
+            _eff = resolve_effective_severity(
+                scanner_severity=f.scanner_severity or f.severity,
+                tool_source=f.source,
+                cvss_status=cat.cvss_status,
+                cvss_severity=cat.cvss_severity,
+                cvss_version=cat.cvss_version,
+                cvss_source=cat.cvss_source,
+                has_internal_conflict=bool(_prov_cvss.get("has_internal_conflict", False)),
+            )
+            f.effective_severity = _eff["effective_severity"]
+            _compat = _eff["effective_severity"].lower()
+            f.severity = "info" if _compat == "informational" else _compat
+            f.severity_source = _eff["severity_source"]
 
 
 def enrich_cve_batch(
@@ -1324,30 +1321,52 @@ def enrich_cve_batch(
             nvd_data: Optional[Dict[str, Any]] = None
             mitre_data: Optional[Dict[str, Any]] = None
             fetch_errors: List[str] = []
+            sources_succeeded: List[str] = []
+            sources_failed: List[str] = []
 
+            # NIST NVD and MITRE CVE Program are complementary official sources:
+            # ALWAYS query BOTH independently on enrichment/refresh so official CNA/ADP
+            # assessments (including CVSS v4.0) are never skipped just because NVD returned
+            # a CVSS v3.1 score or CWE.
             try:
                 nvd_data = fetch_nvd_cve(cve_id)
+                sources_succeeded.append("nist_nvd_v2")
             except Exception as exc:
                 fetch_errors.append(f"nvd:{exc}")
+                sources_failed.append("nist_nvd_v2")
+                prov["nist_nvd"] = {
+                    **(prov.get("nist_nvd") if isinstance(prov.get("nist_nvd"), dict) else {}),
+                    "source_name": "NIST NVD",
+                    "source_record_id": cve_id,
+                    "fetched_at": now_iso,
+                    "verification_status": "ERROR",
+                    "last_error": str(exc)[:500],
+                }
                 logger.warning("NVD fetch failed for %s: %s", cve_id, exc)
 
-            # Query official MITRE CVE Services v5 when NVD is absent, errored, unanalyzed,
-            # or lacks CVSS/CWE (so official CNA/ADP assessments are captured too)
-            nvd_status_low = str((nvd_data or {}).get("vuln_status") or "").strip().lower()
-            needs_mitre = (
-                nvd_data is None
-                or nvd_status_low in _INCOMPLETE_NVD_STATUSES
-                or (
-                    not nvd_data.get("is_rejected")
-                    and (not nvd_data.get("cvss_assessments") or not nvd_data.get("cwe_ids"))
-                )
-            )
-            if needs_mitre:
-                try:
-                    mitre_data = fetch_mitre_cve(cve_id)
-                except Exception as exc:
-                    fetch_errors.append(f"mitre_cve:{exc}")
-                    logger.warning("MITRE CVE v5 fetch failed for %s: %s", cve_id, exc)
+            try:
+                mitre_data = fetch_mitre_cve(cve_id)
+                sources_succeeded.append("mitre_cve_v5")
+            except Exception as exc:
+                fetch_errors.append(f"mitre_cve:{exc}")
+                sources_failed.append("mitre_cve_v5")
+                prov["mitre_cve"] = {
+                    **(prov.get("mitre_cve") if isinstance(prov.get("mitre_cve"), dict) else {}),
+                    "source_name": "MITRE CVE Program",
+                    "source_record_id": cve_id,
+                    "fetched_at": now_iso,
+                    "verification_status": "ERROR",
+                    "last_error": str(exc)[:500],
+                }
+                logger.warning("MITRE CVE v5 fetch failed for %s: %s", cve_id, exc)
+
+            prov["enrichment_completeness"] = {
+                "sources_queried": ["nist_nvd_v2", "mitre_cve_v5"],
+                "sources_succeeded": sources_succeeded,
+                "sources_failed": sources_failed,
+                "complete": bool(not sources_failed),
+                "checked_at": now_iso,
+            }
 
             # Apply CISA KEV tri-state (only if mirror is synced; never overwrite with False if unsynced)
             kev = kev_map.get(cve_id)
@@ -1421,9 +1440,14 @@ def enrich_cve_batch(
             # Handle case where BOTH NVD and MITRE CVE failed or returned 404
             if nvd_data is None and mitre_data is None:
                 # CRITICAL: NEVER overwrite previously verified official CVSS/CWE with NULL on transient failure!
-                had_verified_cvss = cat.cvss_status == "VERIFIED" and cat.cvss_score is not None
+                had_verified_cvss = cat.cvss_status in ("VERIFIED", "STALE") and cat.cvss_score is not None
                 if fetch_errors:
                     cat.enrichment_status = "STALE" if had_verified_cvss else ("PARTIAL" if (kev or epss) else "ERROR")
+                    if had_verified_cvss:
+                        # Keep last known official CVSS untouched; mark explicitly stale
+                        cat.cvss_status = "STALE"
+                        if isinstance(prov.get("cvss"), dict):
+                            prov["cvss"] = {**prov["cvss"], "verification_status": "STALE"}
                     cat.enrichment_error = "; ".join(fetch_errors)[:1000]
                 else:
                     # Confirmed 404 from both NVD and MITRE CVE
@@ -1435,6 +1459,8 @@ def enrich_cve_batch(
                 cat.risk_priority = None
                 cat.source_provenance = prov
                 cat.last_enriched_at = now_utc
+                if fetch_errors and had_verified_cvss:
+                    _recalibrate_linked_findings(db, cat, affected_scan_ids)
                 failed_count += 1
                 details[cve_id] = cat.enrichment_status
                 db.commit()
@@ -1547,15 +1573,20 @@ def enrich_cve_batch(
                 cat.cvss_fetched_at = now_utc
 
             # Official CWEs: NVD > MITRE CVE > CISA KEV (strictly excluding NVD-CWE-noinfo / Other)
-            cwe_ids: List[str] = list((nvd_data or {}).get("cwe_ids") or [])
+            raw_official_cwes: List[str] = list((nvd_data or {}).get("cwe_ids") or [])
+            cwe_origin_sources: List[str] = ["nist_nvd_v2"] if raw_official_cwes else []
             for c in ((mitre_data or {}).get("cwe_ids") or []):
-                if c not in cwe_ids:
-                    cwe_ids.append(c)
-            if not cwe_ids and kev and kev.cwe_ids:
+                if c not in raw_official_cwes:
+                    raw_official_cwes.append(c)
+                    if "mitre_cve_v5" not in cwe_origin_sources:
+                        cwe_origin_sources.append("mitre_cve_v5")
+            if not raw_official_cwes and kev and kev.cwe_ids:
                 for c in kev.cwe_ids:
                     norm = normalize_cwe_id(c)
-                    if norm and norm not in cwe_ids:
-                        cwe_ids.append(norm)
+                    if norm and norm not in raw_official_cwes:
+                        raw_official_cwes.append(norm)
+                if raw_official_cwes:
+                    cwe_origin_sources.append("cisa_kev")
 
             placeholders: List[str] = list((nvd_data or {}).get("nvd_cwe_placeholders") or [])
             for ph in ((mitre_data or {}).get("nvd_cwe_placeholders") or []):
@@ -1563,16 +1594,49 @@ def enrich_cve_batch(
                     placeholders.append(ph)
 
             cat.nvd_cwe_placeholders = placeholders
-            primary_cwe = cwe_ids[0] if cwe_ids else None
+
+            # Resolve MITRE CWE definitions BEFORE evaluating MappingNotes.Usage so valid
+            # MITRE CWEs outside the local bundle are fetched/cached instead of left unverified.
+            for raw_cid in raw_official_cwes:
+                norm_cid = normalize_cwe_id(raw_cid)
+                if norm_cid and norm_cid not in CWE_CATALOG:
+                    try:
+                        ensure_cwe_definition(db, norm_cid, fetch_remote=True)
+                    except Exception:
+                        pass
+
+            # Evaluate MITRE MappingNotes.Usage policy across ALL official candidate CWEs
+            # (Allowed & context-corroborated Allowed-with-Review approved; Discouraged/Prohibited
+            # retained in provenance but NOT auto-approved as final VERIFIED OWASP drivers)
+            cwe_origin_label = "+".join(cwe_origin_sources) if cwe_origin_sources else None
+            cve_context_text = " ".join(
+                str(part).strip()
+                for part in (
+                    (nvd_data or {}).get("description"),
+                    (mitre_data or {}).get("description"),
+                    cat.title,
+                    kev.vulnerability_name if kev else None,
+                )
+                if part and str(part).strip()
+            )
+            cwe_policy = evaluate_cwe_mapping_policy(
+                raw_official_cwes,
+                mapping_source=cwe_origin_label,
+                trust_allowed_with_review=True,
+                context_text=cve_context_text,
+                mapping_method="official_cve_catalog",
+            )
+            cwe_ids = list(cwe_policy["approved_cwe_ids"])
+            primary_cwe = cwe_policy["cwe_id"]
             cwe_meta = ensure_cwe_definition(db, primary_cwe, fetch_remote=True) if primary_cwe else None
-            # Also ensure definitions for any additional CWEs
+            # Also ensure definitions for any additional approved CWEs
             for extra_cwe in cwe_ids[1:]:
                 ensure_cwe_definition(db, extra_cwe, fetch_remote=False)
 
             if primary_cwe:
                 cat.cwe_id = primary_cwe[:50]
                 cat.cwe_ids = cwe_ids
-                cat.cwe_status = "VERIFIED" if cwe_meta else "PARTIAL"
+                cat.cwe_status = "VERIFIED" if cwe_meta else cwe_policy["cwe_status"]
                 prov["mitre_cwe"] = {
                     "source_name": "MITRE CWE",
                     "source_url": (cwe_meta or {}).get("source_url") or f"https://cwe.mitre.org/data/definitions/{primary_cwe.split('-')[1]}.html",
@@ -1583,12 +1647,34 @@ def enrich_cve_batch(
                     "last_successful_sync": now_iso,
                     "verification_status": cat.cwe_status,
                     "cwe_status_mitre": (cwe_meta or {}).get("status"),
+                    "cwe_mapping_usage": cwe_policy["cwe_mapping_usage"],
                     "mapping_usage": (cwe_meta or {}).get("mapping_usage"),
+                    "cwe_mapping_source": cwe_origin_label,
+                    "cwe_mapping_method": "official_cve_catalog",
+                    "scanner_cwe_ids": raw_official_cwes,
+                    "cwe_review_notes": cwe_policy["cwe_review_notes"],
+                    "cwe_assessments": cwe_policy["cwe_assessments"],
                 }
             else:
                 cat.cwe_id = None
                 cat.cwe_ids = []
-                cat.cwe_status = "PENDING" if (cat.vuln_status or "").lower() in _INCOMPLETE_NVD_STATUSES else "UNAVAILABLE"
+                if cwe_policy["cwe_status"] in ("DISCOURAGED", "PROHIBITED", "NEEDS_REVIEW"):
+                    cat.cwe_status = cwe_policy["cwe_status"]
+                    prov["mitre_cwe"] = {
+                        "source_name": "MITRE CWE",
+                        "source_version": CWE_CONTENT_VERSION,
+                        "source_last_modified": CWE_CONTENT_DATE,
+                        "fetched_at": now_iso,
+                        "verification_status": cat.cwe_status,
+                        "cwe_mapping_usage": cwe_policy["cwe_mapping_usage"],
+                        "cwe_mapping_source": cwe_origin_label,
+                        "cwe_mapping_method": "official_cve_catalog",
+                        "scanner_cwe_ids": raw_official_cwes,
+                        "cwe_review_notes": cwe_policy["cwe_review_notes"],
+                        "cwe_assessments": cwe_policy["cwe_assessments"],
+                    }
+                else:
+                    cat.cwe_status = "PENDING" if (cat.vuln_status or "").lower() in _INCOMPLETE_NVD_STATUSES else "UNAVAILABLE"
 
             # Direct Official OWASP Mapping (Web 2025 + Web 2021; API 2023 stored separately for API-context rendering)
             ow_web = resolve_owasp_for_cwes(cwe_ids, is_api_context=False)
@@ -1601,7 +1687,12 @@ def enrich_cve_batch(
             cat.owasp_api_category = ow_api["owasp_api_2023"][:255] if ow_api["owasp_api_2023"] else None
             cat.owasp_mapping_version = ow_web["owasp_mapping_version"]
             cat.owasp_mapping_source = ow_web["owasp_mapping_source"]
-            cat.owasp_status = ow_web["owasp_status"]
+            if ow_web["owasp_2025_categories"] or ow_web["owasp_2021_categories"]:
+                cat.owasp_status = "VERIFIED"
+            elif (cat.vuln_status or "").lower() in _INCOMPLETE_NVD_STATUSES:
+                cat.owasp_status = "PENDING"
+            else:
+                cat.owasp_status = "UNMAPPED"
 
             # Description, Remediation & Official References
             desc = (nvd_data or {}).get("description") or (mitre_data or {}).get("description")

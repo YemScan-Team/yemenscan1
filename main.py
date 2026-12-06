@@ -1032,8 +1032,17 @@ def _serialize_finding_with_catalog(
       - Strictly separates scanner_severity, cvss_severity, effective_severity, severity_source.
       - Applies OWASP API Security Top 10:2023 ONLY when finding.is_api_context is True.
     """
-    from core.cvss_validator import normalize_scanner_severity
-    from core.cwe_owasp_kb import resolve_owasp_for_cwes
+    from core.cvss_validator import (
+        normalize_scanner_severity,
+        resolve_effective_severity,
+        validate_scanner_published_cvss,
+    )
+    from core.cwe_owasp_kb import (
+        WAPITI_CWE_REVIEW_NOTES,
+        evaluate_cwe_mapping_policy,
+        evaluate_official_cwe_definition_review,
+        resolve_evidence_based_owasp,
+    )
     from core.vuln_normalizer import classify_finding_category
 
     raw = finding.raw_output if isinstance(finding.raw_output, dict) else {}
@@ -1064,26 +1073,85 @@ def _serialize_finding_with_catalog(
     if catalog and catalog.cve_id and not cve_references:
         cve_references.append(_serialize_cve_catalog_summary(catalog))
 
-    cwe_id = catalog.cwe_id if catalog else None
-    cwe_ids = list(catalog.cwe_ids or []) if catalog and catalog.cwe_ids else ([cwe_id] if cwe_id else [])
-    cwe_status = (catalog.cwe_status if catalog else None) or ("VERIFIED" if cwe_id else "UNAVAILABLE")
+    info_raw = raw.get("info") if isinstance(raw.get("info"), dict) else {}
+    title = (catalog.title if catalog else None) or raw.get("title", "Unknown Vulnerability")
+    desc = raw.get("description") or (catalog.description if catalog else None) or ""
+
+    cat_prov = (catalog.source_provenance or {}) if catalog and isinstance(catalog.source_provenance, dict) else {}
+    cwe_prov = cat_prov.get("cwe") or cat_prov.get("mitre_cwe") or {}
+    raw_cwe_ids = list(catalog.cwe_ids or []) if catalog and catalog.cwe_ids else ([catalog.cwe_id] if catalog and catalog.cwe_id else [])
+    scanner_cwe_ids = list(raw.get("scanner_cwe_ids") or cwe_prov.get("scanner_cwe_ids") or raw_cwe_ids)
+    cwe_mapping_source = raw.get("cwe_mapping_source") or cwe_prov.get("cwe_mapping_source") or ("official_cve_catalog" if cve_id else None)
+    cwe_mapping_method = raw.get("cwe_mapping_method") or cwe_prov.get("cwe_mapping_method") or cwe_mapping_source
+    cwe_context_text = " ".join(
+        str(p).strip() for p in (title, desc, catalog.description if catalog else None) if p and str(p).strip()
+    )
+    cwe_policy = evaluate_cwe_mapping_policy(
+        raw_cwe_ids,
+        mapping_source=cwe_mapping_source,
+        approved_review_cwes=(
+            set(WAPITI_CWE_REVIEW_NOTES.keys())
+            if str(cwe_mapping_source or "").startswith("wapiti_") or "wapiti" in str(finding.source or "").lower()
+            else None
+        ),
+        trust_allowed_with_review=bool(cve_id),
+        extra_review_notes=list(raw.get("cwe_review_notes") or cwe_prov.get("cwe_review_notes") or []),
+        context_text=cwe_context_text,
+        mapping_method=cwe_mapping_method,
+    )
+    cwe_ids = list(cwe_policy["approved_cwe_ids"])
+    cwe_id = cwe_policy["cwe_id"]
+    cwe_status = (
+        catalog.cwe_status
+        if (catalog and catalog.cwe_status in ("PENDING", "NOT_APPLICABLE", "DISCOURAGED", "PROHIBITED", "NEEDS_REVIEW", "UNMAPPED") and not cwe_ids)
+        else cwe_policy["cwe_status"]
+    )
+    cwe_mapping_usage = raw.get("cwe_mapping_usage") or cwe_prov.get("cwe_mapping_usage") or cwe_policy["cwe_mapping_usage"]
+    cwe_review_notes = list(cwe_policy["cwe_review_notes"])
+    cwe_assessments = list(raw.get("cwe_assessments") or cwe_prov.get("cwe_assessments") or cwe_policy["cwe_assessments"])
+    csp_violation_types = list(raw.get("csp_violation_types") or [])
     nvd_cwe_placeholders = list(catalog.nvd_cwe_placeholders or []) if catalog else []
 
-    # Official CVSS (ONLY from verified/conflicted official catalog; NEVER from scanner hints)
+    if not cve_id and not cwe_ids and (not catalog or catalog.enrichment_status != "QUARANTINED_TEST"):
+        def_review = evaluate_official_cwe_definition_review(raw)
+        if def_review:
+            if def_review.get("csp_violation_types") and not csp_violation_types:
+                csp_violation_types = list(def_review["csp_violation_types"])
+            for note in (def_review.get("cwe_review_notes") or []):
+                if note and note not in cwe_review_notes:
+                    cwe_review_notes.append(note)
+            if def_review.get("approved_cwe_ids"):
+                cwe_ids = list(def_review["approved_cwe_ids"])
+                cwe_id = def_review["cwe_id"]
+                cwe_status = "VERIFIED"
+                cwe_mapping_usage = def_review.get("cwe_mapping_usage") or "Allowed"
+                cwe_mapping_source = def_review.get("cwe_mapping_source") or "official_cwe_definition_review"
+                cwe_mapping_method = def_review.get("cwe_mapping_method") or "official_cwe_definition_review"
+                for a_item in (def_review.get("cwe_assessments") or []):
+                    if a_item not in cwe_assessments:
+                        cwe_assessments.append(a_item)
+            elif cwe_status not in ("DISCOURAGED", "PROHIBITED") and def_review.get("cwe_status"):
+                cwe_status = def_review["cwe_status"]
+
+    # Official Reference CVSS (ONLY from verified/stale official catalog; NEVER from scanner hints
+    # and NEVER exposing an internally conflicted score as a verified primary display score)
+    cvss_prov_pre = (catalog.source_provenance or {}).get("cvss", {}) if catalog and isinstance(catalog.source_provenance, dict) else {}
+    has_internal_conflict = bool(cvss_prov_pre.get("has_internal_conflict", False))
     cvss_status = (catalog.cvss_status if catalog else None) or ("PENDING" if cve_id else "UNAVAILABLE")
-    cvss_score = catalog.cvss_score if catalog and cvss_status in ("VERIFIED", "CONFLICT") else None
-    cvss_vector = catalog.cvss_vector if catalog and cvss_status in ("VERIFIED", "CONFLICT") else None
-    cvss_version = catalog.cvss_version if catalog and cvss_status in ("VERIFIED", "CONFLICT") else None
-    cvss_severity = catalog.cvss_severity if catalog and cvss_status in ("VERIFIED", "CONFLICT") else None
-    cvss_source = catalog.cvss_source if catalog and cvss_status in ("VERIFIED", "CONFLICT") else None
-    cvss_source_type = catalog.cvss_source_type if catalog and cvss_status in ("VERIFIED", "CONFLICT") else None
+    _displayable_ref_states = ("VERIFIED", "STALE")
+    ref_cvss_valid = bool(catalog and cvss_status in _displayable_ref_states and not has_internal_conflict)
+    cvss_score = catalog.cvss_score if ref_cvss_valid else None
+    cvss_vector = catalog.cvss_vector if ref_cvss_valid else None
+    cvss_version = catalog.cvss_version if ref_cvss_valid else None
+    cvss_severity = catalog.cvss_severity if ref_cvss_valid else None
+    cvss_source = catalog.cvss_source if ref_cvss_valid else None
+    cvss_source_type = catalog.cvss_source_type if ref_cvss_valid else None
     cvss_reference_url = catalog.cvss_reference_url if catalog else None
     cvss_fetched_at = catalog.cvss_fetched_at.isoformat() if catalog and catalog.cvss_fetched_at else None
     cvss_last_modified = catalog.cvss_last_modified if catalog else None
     cvss_assessments = list(catalog.cvss_assessments or []) if catalog else []
 
     # Strict Severity Separation
-    info_raw = raw.get("info") if isinstance(raw.get("info"), dict) else {}
     scanner_severity = (
         finding.scanner_severity
         or normalize_scanner_severity(
@@ -1094,36 +1162,80 @@ def _serialize_finding_with_catalog(
             or finding.severity
         )
     ).upper()
-    if cvss_status == "VERIFIED" and cvss_severity:
-        effective_severity = cvss_severity.upper()
-        severity_source = finding.severity_source or f"official_cvss_v{cvss_version or '3.1'}_{(cvss_source or 'official').replace(' ', '_')}"
-    else:
-        effective_severity = (finding.effective_severity or scanner_severity).upper()
-        tool_slug = re.sub(r"[^a-z0-9]+", "_", (finding.source or "scanner").lower()).strip("_") or "scanner"
-        severity_source = finding.severity_source or f"scanner_{tool_slug}"
 
-    # Official OWASP (Web 2025 primary + Web 2021 historical + API 2023 ONLY on API context)
-    ow_resolved = resolve_owasp_for_cwes(cwe_ids, is_api_context=is_api_ctx)
-    owasp_2025_cats = (
-        list(catalog.owasp_2025_categories)
-        if catalog and catalog.owasp_2025_categories is not None
-        else ow_resolved["owasp_2025_categories"]
+    # Validate Scanner-Published CVSS strictly separated from Reference CVSS
+    # (recovers full version/source/reference_url provenance even for existing recent findings)
+    raw_classif = info_raw.get("classification") if isinstance(info_raw.get("classification"), dict) else {}
+    raw_sc_score = (
+        raw.get("scanner_cvss_score")
+        if raw.get("scanner_cvss_score") is not None
+        else (raw_classif.get("cvss-score") if raw_classif.get("cvss-score") is not None else raw_classif.get("cvss_score"))
     )
-    owasp_2021_cats = (
-        list(catalog.owasp_2021_categories)
-        if catalog and catalog.owasp_2021_categories is not None
-        else ow_resolved["owasp_2021_categories"]
+    raw_sc_vec = (
+        raw.get("scanner_cvss_vector")
+        or raw_classif.get("cvss-metrics")
+        or raw_classif.get("cvss_metrics")
+        or raw_classif.get("cvss-vector")
     )
-    owasp_api_2023_cats = (
-        (list(catalog.owasp_api_2023_categories) if catalog and catalog.owasp_api_2023_categories is not None else ow_resolved["owasp_api_2023_categories"])
-        if is_api_ctx
-        else []
+    scanner_cvss_meta = validate_scanner_published_cvss(
+        raw_sc_score,
+        raw_sc_vec,
+        template_id=raw.get("template_id") or raw.get("template-id") or (raw.get("id") if "nuclei" in str(finding.source or raw.get("source") or "").lower() else None),
+        template_path=raw.get("template_path") or raw.get("template-path"),
+        template_source=raw.get("template_source"),
+        template_version=raw.get("template_version") or raw.get("templates_version"),
+        templates_commit=raw.get("templates_commit"),
+        template_signed=raw.get("template_signed"),
+        scanner_severity=scanner_severity,
+        source=finding.source or raw.get("source"),
     )
+
+    _eff = resolve_effective_severity(
+        scanner_severity=scanner_severity,
+        tool_source=finding.source,
+        cvss_status=cvss_status,
+        cvss_severity=cvss_severity,
+        cvss_version=cvss_version,
+        cvss_source=cvss_source,
+        has_internal_conflict=has_internal_conflict,
+    )
+    effective_severity = _eff["effective_severity"]
+    severity_source = _eff["severity_source"]
+    cvss_is_stale = _eff["cvss_is_stale"]
+
+    raw_tags = raw.get("tags") or (info_raw.get("tags") if isinstance(info_raw.get("tags"), list) else [])
+    finding_category = raw.get("finding_category") or classify_finding_category(
+        title=title,
+        source_rule=str(raw.get("source_rule") or raw.get("template_id") or raw.get("id") or ""),
+        scanner_severity=scanner_severity,
+        tags=raw_tags if isinstance(raw_tags, list) else [],
+        cve_id=cve_id,
+        cwe_id=cwe_id,
+    )
+    if not cwe_ids and cwe_status == "UNAVAILABLE" and not cve_id and finding_category == "vulnerability":
+        cwe_status = "UNMAPPED"
+
+    # Two-Path Official OWASP (Path 1 direct CWE + Path 2 evidence-based official OWASP docs)
+    ow_resolved = resolve_evidence_based_owasp(
+        raw,
+        cwe_ids,
+        is_api_context=is_api_ctx,
+        finding_category=finding_category,
+    )
+    owasp_2025_cats = list(ow_resolved["owasp_2025_categories"])
+    owasp_2021_cats = list(ow_resolved["owasp_2021_categories"])
+    owasp_api_2023_cats = list(ow_resolved["owasp_api_2023_categories"]) if is_api_ctx else []
     owasp_primary = owasp_2025_cats[0] if owasp_2025_cats else None
     owasp_api_primary = owasp_api_2023_cats[0] if owasp_api_2023_cats else None
-    owasp_mapping_version = (catalog.owasp_mapping_version if catalog else None) or ow_resolved["owasp_mapping_version"]
-    owasp_mapping_source = (catalog.owasp_mapping_source if catalog else None) or ow_resolved["owasp_mapping_source"]
-    owasp_status = (catalog.owasp_status if catalog else None) or ow_resolved["owasp_status"]
+    owasp_mapping_version = ow_resolved["owasp_mapping_version"]
+    owasp_mapping_source = ow_resolved["owasp_mapping_source"]
+    owasp_mapping_method = ow_resolved.get("owasp_mapping_method")
+    if catalog and catalog.enrichment_status in ("REJECTED", "QUARANTINED_TEST"):
+        owasp_status = "NOT_APPLICABLE"
+    elif cve_id and ow_resolved["owasp_status"] != "VERIFIED" and (not catalog or catalog.enrichment_status in ("PENDING", "pending")):
+        owasp_status = "PENDING"
+    else:
+        owasp_status = ow_resolved["owasp_status"]
 
     # Official Tri-State KEV & FIRST EPSS
     is_cisa_kev = catalog.is_cisa_kev if (catalog and cve_id) else None
@@ -1137,21 +1249,33 @@ def _serialize_finding_with_catalog(
     epss_percentile = catalog.epss_percentile if (catalog and cve_id and epss_status in ("VERIFIED", "STALE")) else None
     epss_date = catalog.epss_date if (catalog and cve_id and epss_status in ("VERIFIED", "STALE")) else None
 
-    title = (catalog.title if catalog else None) or raw.get("title", "Unknown Vulnerability")
-    desc = raw.get("description") or (catalog.description if catalog else None) or ""
     remediation = (catalog.standard_remediation if catalog else None) or raw.get("standard_remediation") or raw.get("remediation", "")
-    enrichment_status = (catalog.enrichment_status if catalog else None) or ("PENDING" if cve_id else "NOT_APPLICABLE")
-    enrichment_source = catalog.enrichment_source if catalog else None
+    if catalog and catalog.enrichment_status == "QUARANTINED_TEST":
+        cve_status = "NOT_APPLICABLE"
+        enrichment_status = "QUARANTINED_TEST"
+        enrichment_source = catalog.enrichment_source
+    elif cve_id:
+        enrichment_status = (catalog.enrichment_status if catalog else None) or "PENDING"
+        cve_status = enrichment_status
+        enrichment_source = catalog.enrichment_source if catalog else None
+    else:
+        cve_status = "NOT_APPLICABLE"
+        if finding_category in ("technology_detection", "informational"):
+            enrichment_status = "NOT_APPLICABLE"
+            enrichment_source = "scanner_observation"
+        elif cwe_status == "VERIFIED" and owasp_status == "VERIFIED":
+            enrichment_status = "VERIFIED"
+            enrichment_source = "+".join(s for s in (cwe_mapping_source, owasp_mapping_source) if s) or (catalog.enrichment_source if catalog else None)
+        elif cwe_status in ("VERIFIED", "PARTIAL") or owasp_status == "VERIFIED":
+            enrichment_status = "PARTIAL"
+            enrichment_source = "+".join(s for s in (cwe_mapping_source, owasp_mapping_source) if s) or (catalog.enrichment_source if catalog else None)
+        elif cwe_status in ("DISCOURAGED", "NEEDS_REVIEW", "PROHIBITED"):
+            enrichment_status = cwe_status
+            enrichment_source = cwe_mapping_source or (catalog.enrichment_source if catalog else None)
+        else:
+            enrichment_status = "UNMAPPED"
+            enrichment_source = (catalog.enrichment_source if catalog else None) or "scanner_only"
     reference_links = (catalog.reference_links if catalog and catalog.reference_links else None) or raw.get("references") or raw.get("reference_links") or []
-    raw_tags = raw.get("tags") or (info_raw.get("tags") if isinstance(info_raw.get("tags"), list) else [])
-    finding_category = raw.get("finding_category") or classify_finding_category(
-        title=title,
-        source_rule=str(raw.get("source_rule") or raw.get("id") or ""),
-        scanner_severity=scanner_severity,
-        tags=raw_tags if isinstance(raw_tags, list) else [],
-        cve_id=cve_id,
-        cwe_id=cwe_id,
-    )
     cvss_prov = (catalog.source_provenance or {}).get("cvss", {}) if catalog and isinstance(catalog.source_provenance, dict) else {}
 
     return {
@@ -1165,7 +1289,11 @@ def _serialize_finding_with_catalog(
         "effective_severity": effective_severity,
         "severity_source": severity_source,
         "is_api_context": is_api_ctx,
+        "api_context_basis": raw.get("api_context_basis"),
         "has_internal_conflict": bool(cvss_prov.get("has_internal_conflict", False)),
+        "internal_conflict_details": list(cvss_prov.get("internal_conflict_details") or []),
+        "cvss_is_stale": cvss_is_stale,
+        "wapiti_level": raw.get("wapiti_level"),
         "has_source_divergence": bool(cvss_prov.get("has_source_divergence", False)),
         "source_divergence_details": list(cvss_prov.get("source_divergence_details") or []),
         "owasp_mappings_detail": ow_resolved["owasp_mappings_detail"],
@@ -1178,13 +1306,21 @@ def _serialize_finding_with_catalog(
         # CVE & Multi-CVE independent records
         "cve_id": cve_id,
         "cve_ids": cve_ids,
+        "cve_status": cve_status,
         "cve_references": cve_references,
         "vuln_status": catalog.vuln_status if catalog else None,
         "is_disputed": bool(catalog.is_disputed) if catalog else False,
         # Official CWE
         "cwe_id": cwe_id,
         "cwe_ids": cwe_ids,
+        "scanner_cwe_ids": scanner_cwe_ids,
         "cwe_status": cwe_status,
+        "cwe_mapping_usage": cwe_mapping_usage,
+        "cwe_mapping_source": cwe_mapping_source,
+        "cwe_mapping_method": cwe_mapping_method,
+        "cwe_review_notes": cwe_review_notes,
+        "cwe_assessments": cwe_assessments,
+        "csp_violation_types": csp_violation_types,
         "nvd_cwe_placeholders": nvd_cwe_placeholders,
         # Official CVSS (NULL / UNAVAILABLE when absent)
         "cvss_score": cvss_score,
@@ -1197,9 +1333,17 @@ def _serialize_finding_with_catalog(
         "cvss_last_modified": cvss_last_modified,
         "cvss_status": cvss_status,
         "cvss_assessments": cvss_assessments,
-        # Non-authoritative scanner hints preserved transparently
-        "scanner_cvss_score": raw.get("scanner_cvss_score"),
-        "scanner_cvss_vector": raw.get("scanner_cvss_vector"),
+        # Scanner-Published CVSS preserved strictly separated from Reference CVSS
+        "scanner_cvss_score": scanner_cvss_meta["scanner_cvss_score"],
+        "scanner_cvss_vector": scanner_cvss_meta["scanner_cvss_vector"],
+        "scanner_cvss_version": scanner_cvss_meta["scanner_cvss_version"],
+        "scanner_cvss_source": scanner_cvss_meta["scanner_cvss_source"],
+        "scanner_cvss_reference_url": scanner_cvss_meta["scanner_cvss_reference_url"],
+        "scanner_cvss_trusted": scanner_cvss_meta["scanner_cvss_trusted"],
+        "scanner_cvss_display_eligible": scanner_cvss_meta["scanner_cvss_display_eligible"],
+        "scanner_cvss_validation_status": scanner_cvss_meta["scanner_cvss_validation_status"],
+        "template_id": scanner_cvss_meta["template_id"] or raw.get("template_id"),
+        "template_version": scanner_cvss_meta["template_version"] or raw.get("templates_version"),
         "scanner_epss_score": raw.get("scanner_epss_score"),
         # Official OWASP (2025 primary + 2021 historical + API 2023 gated)
         "owasp_category": owasp_primary,
@@ -1209,6 +1353,7 @@ def _serialize_finding_with_catalog(
         "owasp_api_2023_categories": owasp_api_2023_cats,
         "owasp_mapping_version": owasp_mapping_version,
         "owasp_mapping_source": owasp_mapping_source,
+        "owasp_mapping_method": owasp_mapping_method,
         "owasp_status": owasp_status,
         # Independent Official Threat Intelligence Signals (No custom risk priority!)
         "is_cisa_kev": is_cisa_kev,
@@ -1233,41 +1378,16 @@ def _serialize_finding_with_catalog(
     }
 
 
-def _summarize_finding_categories(items: List[Dict[str, Any]]) -> Dict[str, int]:
+def _summarize_finding_categories(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    Separates actual security vulnerabilities from technology/WAF detections and
-    general informational observations so WAF/banner hits are never silently
-    counted as active vulnerabilities.
+    Operational statistics shared by all APIs/reports/exports (single implementation):
+    separates actual vulnerabilities from technology detections and informational
+    findings, excludes QUARANTINED_TEST, and computes verified-CVSS coverage over
+    actual vulnerabilities only.
     """
-    from core.vuln_normalizer import classify_finding_category
+    from core.vuln_normalizer import compute_operational_finding_stats
 
-    vuln_cnt = 0
-    tech_cnt = 0
-    info_cnt = 0
-    for item in items:
-        cat = item.get("finding_category")
-        if not cat:
-            cat = classify_finding_category(
-                title=item.get("title"),
-                source_rule=item.get("source_rule") or item.get("id"),
-                scanner_severity=item.get("scanner_severity") or item.get("severity"),
-                tags=item.get("tags") if isinstance(item.get("tags"), list) else [],
-                cve_id=item.get("cve_id"),
-                cwe_id=item.get("cwe_id"),
-            )
-            item["finding_category"] = cat
-        if cat == "technology_detection":
-            tech_cnt += 1
-        elif cat == "informational":
-            info_cnt += 1
-        else:
-            vuln_cnt += 1
-    return {
-        "vulnerability_count": vuln_cnt,
-        "technology_detection_count": tech_cnt,
-        "informational_count": info_cnt,
-        "total_observations": len(items),
-    }
+    return compute_operational_finding_stats(items)
 
 
 def _check_scan_read_access(
@@ -1463,10 +1583,7 @@ def get_vulnerabilities(
         "status": "success",
         "scan_id": active_scan_id,
         "total_vulnerabilities_found": cat_counts["vulnerability_count"],
-        "vulnerability_count": cat_counts["vulnerability_count"],
-        "technology_detection_count": cat_counts["technology_detection_count"],
-        "informational_count": cat_counts["informational_count"],
-        "total_observations": cat_counts["total_observations"],
+        **cat_counts,
         "vulnerabilities": results,
         "data": results,
         "waf_bypass": waf_info,
@@ -2119,16 +2236,25 @@ def generate_fallback_report(scan_id: str, r_type: str, db: Optional[Session] = 
 
     # Load live DB-enriched findings first (fallback to disk only if not yet ingested)
     vulns = _load_enriched_scan_findings(db, scan_id, allow_disk_fallback=True)
-    vuln_count = len(vulns) if vulns else stats.get("vulnerabilities_count", 0)
+    op_stats = _summarize_finding_categories(vulns) if vulns else None
+    vuln_count = op_stats["vulnerability_count"] if op_stats else stats.get("vulnerabilities_count", 0)
+    tech_count = op_stats["technology_detection_count"] if op_stats else 0
+    info_obs_count = op_stats["informational_count"] if op_stats else 0
+    unknown_count = op_stats["unknown_severity_count"] if op_stats else 0
+    cvss_cov_txt = (
+        f"{op_stats['vulnerabilities_with_verified_cvss_count']}/{op_stats['vulnerability_count']} "
+        f"({op_stats['cvss_coverage_percentage']}%)"
+        if op_stats and op_stats["vulnerability_count"] else "N/A"
+    )
 
     sev_tally = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-    if vulns:
-        for v in vulns:
-            s = str(v.get("effective_severity") or v.get("severity") or "info").lower()
-            if s in ("informational", "none", "unknown"):
-                sev_tally["info"] += 1
-            elif s in sev_tally:
-                sev_tally[s] += 1
+    if op_stats:
+        sc = op_stats["severity_counts"]
+        sev_tally["critical"] = sc["critical"]
+        sev_tally["high"] = sc["high"]
+        sev_tally["medium"] = sc["medium"]
+        sev_tally["low"] = sc["low"]
+        sev_tally["info"] = sc["informational"] + sc["none"]
     else:
         sev_stats = stats.get("vuln_by_severity", {}) if isinstance(stats.get("vuln_by_severity"), dict) else {}
         for k in sev_tally:
@@ -2178,7 +2304,11 @@ def generate_fallback_report(scan_id: str, r_type: str, db: Optional[Session] = 
 
 - مستوى الخطر الكلي: [{risk_color}]
 - عدد الأصول والخدمات الرقمية المفحوصة: [{sub_count} نطاقاً فرعياً، و {urls_count} خدمة ويب نشطة، و {apis_count} مسار برمجي]
-- التهديدات الاستراتيجية المرصودة: [{vuln_count} ثغرة أمنية موزعة]
+- التهديدات الاستراتيجية المرصودة: [{vuln_count} ثغرة أمنية فعلية]
+- اكتشافات التقنيات (غير مصنفة كثغرات): [{tech_count}]
+- الملاحظات المعلوماتية: [{info_obs_count}]
+- ملاحظات بخطورة غير محددة (UNKNOWN): [{unknown_count}]
+- تغطية CVSS المرجعية الموثّقة على الثغرات الفعلية: [{cvss_cov_txt}]
 - مؤشر الثغرات الحرجة (Critical): [{crit_count}]
 - مؤشر الثغرات عالية الخطورة (High): [{high_count}]
 - مؤشر الثغرات متوسطة الخطورة (Medium): [{med_count}]
@@ -2212,6 +2342,7 @@ def generate_fallback_report(scan_id: str, r_type: str, db: Optional[Session] = 
                 title = v.get("title", "ثغرة أمنية غير محددة")
                 eff_sev = str(v.get("effective_severity") or v.get("severity") or "UNKNOWN").upper()
                 scan_sev = str(v.get("scanner_severity") or eff_sev).upper()
+                sev_src = v.get("severity_source") or "unknown"
                 ref_parts = []
                 if v.get("cve_id"):
                     ref_parts.append(f"CVE: {v['cve_id']}")
@@ -2225,8 +2356,9 @@ def generate_fallback_report(scan_id: str, r_type: str, db: Optional[Session] = 
 
                 cvss_txt = (
                     f"{v['cvss_score']} (v{v.get('cvss_version') or '?'} - {v.get('cvss_source') or 'official'})"
+                    + (" [STALE - قد تكون قديمة]" if v.get("cvss_is_stale") else "")
                     if v.get("cvss_score") is not None
-                    else f"غير متوفر مرجعياً ({v.get('cvss_status') or 'UNAVAILABLE'})"
+                    else f"N/A ({v.get('cvss_status') or 'UNAVAILABLE'})"
                 )
                 epss_txt = (
                     f"{v['epss_score']} (date={v.get('epss_date') or 'N/A'})"
@@ -2252,7 +2384,7 @@ def generate_fallback_report(scan_id: str, r_type: str, db: Optional[Session] = 
                     lang = "bash"
                     code = f"# التحقق من المسار وتأمين التكوينات\ncurl -I -s {target_url}\n# تطبيق التحديثات الأمنية وإعادة تشغيل الخدمة"
 
-                item = f"""### {title} - الخطورة الفعّالة: {eff_sev} (خطورة الأداة: {scan_sev})
+                item = f"""### {title} - الخطورة الفعّالة: {eff_sev} (مصدر التصنيف: {sev_src} | خطورة الأداة: {scan_sev})
 - المعيار المرجعي الرسمي: {ref_str}
 - مؤشرات التقييم المستقلة: CVSS: {cvss_txt} | EPSS: {epss_txt} | CISA KEV: {kev_txt}
 - الرابط المتأثر (Target URL): `{target_url}`
@@ -2400,7 +2532,7 @@ def markdown_to_html(md_text: str) -> str:
 
     return "\n".join(html_lines)
 
-def build_standalone_html(report_md: str, scan_id: str, r_type: str, status: dict) -> str:
+def build_standalone_html(report_md: str, scan_id: str, r_type: str, status: dict, op_stats: Optional[Dict[str, Any]] = None) -> str:
     """Builds a beautiful, responsive, self-contained HTML assessment report."""
     body_content = markdown_to_html(report_md)
     domain = status.get("target_domain", "Target")
@@ -2409,7 +2541,13 @@ def build_standalone_html(report_md: str, scan_id: str, r_type: str, status: dic
     ports_count = stats.get("open_ports_count", 0)
     urls_count = stats.get("live_urls_count", 0)
     apis_count = stats.get("api_endpoints_count", 0)
-    vuln_count = stats.get("vulnerabilities_count", 0)
+    vuln_count = op_stats["vulnerability_count"] if op_stats else stats.get("vulnerabilities_count", 0)
+    tech_box_count = op_stats["technology_detection_count"] if op_stats else 0
+    info_box_count = op_stats["informational_count"] if op_stats else 0
+    cvss_box = (
+        f"{op_stats['cvss_coverage_percentage']}%"
+        if op_stats and op_stats["vulnerability_count"] else "N/A"
+    )
     is_exec = (r_type == "executive")
     title = "التقرير الأمني الاستشاري للإدارة العليا (CISO Assessment)" if is_exec else "التقرير الأمني التقني للمطورين ومديري الأنظمة (Technical Remediation)"
     badge_theme = "#0284c7" if is_exec else "#6366f1"
@@ -2743,7 +2881,19 @@ def build_standalone_html(report_md: str, scan_id: str, r_type: str, status: dic
                 </div>
                 <div class="stat-box">
                     <div class="num" style="color: #ef4444;">{vuln_count}</div>
-                    <div class="lbl">الثغرات المكتشفة</div>
+                    <div class="lbl">الثغرات الفعلية</div>
+                </div>
+                <div class="stat-box">
+                    <div class="num">{tech_box_count}</div>
+                    <div class="lbl">اكتشافات التقنيات</div>
+                </div>
+                <div class="stat-box">
+                    <div class="num">{info_box_count}</div>
+                    <div class="lbl">ملاحظات معلوماتية</div>
+                </div>
+                <div class="stat-box">
+                    <div class="num">{cvss_box}</div>
+                    <div class="lbl">تغطية CVSS الموثّقة</div>
                 </div>
             </div>
         </div>
@@ -3222,7 +3372,12 @@ def export_scan_html(
     if not content:
         content = generate_fallback_report(scan_id, r_type, db=db)
 
-    html_content = build_standalone_html(content, scan_id, r_type, status)
+    html_op_stats = None
+    try:
+        html_op_stats = _summarize_finding_categories(_load_enriched_scan_findings(db, scan_id))
+    except Exception:
+        html_op_stats = None
+    html_content = build_standalone_html(content, scan_id, r_type, status, op_stats=html_op_stats)
     filename = f"YemenScan_{r_type.capitalize()}_Report_{scan_id}.html"
     return HTMLResponse(
         content=html_content,
@@ -3400,6 +3555,10 @@ def export_scan_json(
             "vulnerabilities_count": cat_counts["vulnerability_count"],
             "technology_detection_count": cat_counts["technology_detection_count"],
             "informational_count": cat_counts["informational_count"],
+            "unknown_severity_count": cat_counts["unknown_severity_count"],
+            "vulnerabilities_with_verified_cvss_count": cat_counts["vulnerabilities_with_verified_cvss_count"],
+            "vulnerabilities_without_verified_cvss_count": cat_counts["vulnerabilities_without_verified_cvss_count"],
+            "cvss_coverage_percentage": cat_counts["cvss_coverage_percentage"],
             "total_observations": cat_counts["total_observations"],
         }),
         "surface_discovery": {
@@ -3416,10 +3575,7 @@ def export_scan_json(
         },
         "vulnerabilities": {
             "total_count": cat_counts["vulnerability_count"],
-            "vulnerability_count": cat_counts["vulnerability_count"],
-            "technology_detection_count": cat_counts["technology_detection_count"],
-            "informational_count": cat_counts["informational_count"],
-            "total_observations": cat_counts["total_observations"],
+            **cat_counts,
             "findings": vulns
         },
         "reports": reports

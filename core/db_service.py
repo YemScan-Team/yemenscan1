@@ -382,11 +382,11 @@ def _parse_cvss(data: Dict[str, Any]) -> Tuple[Optional[float], Optional[str]]:
     score = None
     vector = None
 
-    # Score
-    raw_score = data.get("cvss_score") or data.get("cvss-score")
+    # Score (explicit None check so CVSS 0.0 is never dropped)
+    raw_score = data.get("cvss_score") if data.get("cvss_score") is not None else data.get("cvss-score")
     classif = _get_classification(data)
     if raw_score is None and classif:
-        raw_score = classif.get("cvss-score") or classif.get("cvss_score")
+        raw_score = classif.get("cvss-score") if classif.get("cvss-score") is not None else classif.get("cvss_score")
         vector = classif.get("cvss-metrics") or classif.get("cvss_vector")
 
     if raw_score is not None:
@@ -421,6 +421,67 @@ def _parse_owasp(data: Dict[str, Any]) -> Optional[str]:
             return owasp.strip()
 
     return str(category) if category else None
+
+
+def _build_non_cve_catalog_identity_key(
+    vuln_data: Dict[str, Any],
+    norm: Dict[str, Any],
+) -> str:
+    """
+    Constructs a deterministic, tool-aware catalog identity key for non-CVE findings
+    based strictly on structured scanner identity (template ID / rule / Wapiti module
+    + category) — NEVER on title alone and NEVER on CWE similarity.
+    Prevents unrelated rules sharing a generic title from contaminating each other's
+    CWE or OWASP records in `vulnerability_catalog`.
+    """
+    source_raw = str(vuln_data.get("source") or vuln_data.get("tool") or "").strip().lower()
+    sources_list = [str(s).strip().lower() for s in (vuln_data.get("sources") or [])]
+    src_ev = vuln_data.get("source_evidence") if isinstance(vuln_data.get("source_evidence"), dict) else {}
+
+    is_nuclei = "nuclei" in source_raw or "nuclei" in sources_list or bool(vuln_data.get("template_id") or vuln_data.get("template-id"))
+    is_wapiti = "wapiti" in source_raw or "wapiti" in sources_list or str(vuln_data.get("id") or "").startswith("WAP-")
+
+    base_key: Optional[str] = None
+    if is_nuclei:
+        tid = str(
+            vuln_data.get("template_id")
+            or vuln_data.get("template-id")
+            or vuln_data.get("source_rule")
+            or vuln_data.get("id")
+            or ""
+        ).strip().lower()
+        if tid:
+            base_key = f"nuclei:{tid}"
+
+    if not base_key and is_wapiti:
+        w_mod = str(vuln_data.get("wapiti_module") or src_ev.get("module") or "").strip().lower()
+        w_cat = str(vuln_data.get("wapiti_category") or vuln_data.get("source_rule") or "").strip().lower()
+        if w_cat:
+            base_key = f"wapiti:{w_mod}:{w_cat}"
+
+    if not base_key:
+        rule = str(
+            vuln_data.get("source_rule")
+            or vuln_data.get("template_id")
+            or vuln_data.get("template-id")
+            or vuln_data.get("wapiti_category")
+            or ""
+        ).strip().lower()
+        tool_slug = re.sub(r"[^a-z0-9]+", "_", source_raw).strip("_") or "scanner"
+        if rule:
+            base_key = f"{tool_slug}:{rule}"
+        else:
+            title_fallback = str(norm.get("title") or vuln_data.get("title") or "unknown").strip().lower()
+            base_key = f"{tool_slug}:title:{title_fallback}"
+
+    # Evidence-dependent rules (CSP, cookie flags, git-config, EOL) vary in CWE/status
+    # per concrete HTTP/cookie evidence; scope their catalog key by evidence outcome so
+    # different targets/cookies never cross-contaminate one another.
+    if any(tok in base_key for tok in ("git-config", "content security policy", ":csp:", "cookie", "-eol")):
+        ev_bucket = (norm.get("cwe_id") or norm.get("cwe_status") or "unmapped").strip().lower()
+        return f"{base_key}:ev:{ev_bucket}"
+
+    return base_key
 
 
 def get_or_create_catalog_entry(
@@ -586,42 +647,99 @@ def get_or_create_catalog_entry(
         return db.query(VulnerabilityCatalog).filter(VulnerabilityCatalog.cve_id == cve_id).one()
 
     catalog_entry: Optional[VulnerabilityCatalog] = None
+    non_cve_identity_key: Optional[str] = None
     if cve_id:
         catalog_entry = (
             db.query(VulnerabilityCatalog)
             .filter(VulnerabilityCatalog.cve_id == cve_id)
             .first()
         )
-    elif title:
-        catalog_entry = (
+    else:
+        non_cve_identity_key = _build_non_cve_catalog_identity_key(vuln_data, norm)
+        # Match ONLY an existing non-CVE row carrying the EXACT SAME structured rule identity key.
+        # NEVER match by `title` alone and NEVER reuse an untagged legacy title-only row.
+        non_cve_candidates = (
             db.query(VulnerabilityCatalog)
-            .filter(VulnerabilityCatalog.cve_id.is_(None), VulnerabilityCatalog.title == title)
-            .first()
+            .filter(VulnerabilityCatalog.cve_id.is_(None))
+            .all()
         )
+        for cand in non_cve_candidates:
+            prov = cand.source_provenance if isinstance(cand.source_provenance, dict) else {}
+            if prov.get("catalog_identity_key") == non_cve_identity_key:
+                catalog_entry = cand
+                break
+
+    cwe_prov_payload = {
+        "cwe_mapping_source": norm.get("cwe_mapping_source"),
+        "cwe_mapping_method": norm.get("cwe_mapping_method"),
+        "cwe_mapping_usage": norm.get("cwe_mapping_usage"),
+        "cwe_review_notes": list(norm.get("cwe_review_notes") or []),
+        "scanner_cwe_ids": list(norm.get("scanner_cwe_ids") or []),
+        "cwe_assessments": list(norm.get("cwe_assessments") or []),
+    }
 
     if catalog_entry:
         # Never overwrite verified CVE catalog rows during scanner ingestion
         if not catalog_entry.cve_id:
+            from core.cwe_owasp_kb import resolve_evidence_based_owasp
+
             updated = False
-            if cwe_ids:
-                existing_cwes = list(catalog_entry.cwe_ids or ([catalog_entry.cwe_id] if catalog_entry.cwe_id else []))
-                merged_cwes = list(existing_cwes)
-                for cid_item in cwe_ids:
-                    if cid_item and cid_item not in merged_cwes:
-                        merged_cwes.append(cid_item)
-                if merged_cwes != existing_cwes or (not catalog_entry.cwe_id and cwe_id):
-                    catalog_entry.cwe_id = catalog_entry.cwe_id or cwe_id
-                    catalog_entry.cwe_ids = merged_cwes
-                    catalog_entry.cwe_status = cwe_status
-                    updated = True
-            if not catalog_entry.owasp_2025_categories and owasp_2025_categories:
-                catalog_entry.owasp_2025_categories = owasp_2025_categories
-                catalog_entry.owasp_2021_categories = owasp_2021_categories
-                catalog_entry.owasp_category = owasp_category
-                catalog_entry.owasp_mapping_version = owasp_mapping_version
-                catalog_entry.owasp_mapping_source = owasp_mapping_source
-                catalog_entry.owasp_status = owasp_status
+            # Keep THIS rule's exact approved CWEs (never cross-contaminating from another rule)
+            if list(catalog_entry.cwe_ids or []) != list(cwe_ids or []) or catalog_entry.cwe_id != cwe_id or catalog_entry.cwe_status != cwe_status:
+                catalog_entry.cwe_id = cwe_id
+                catalog_entry.cwe_ids = list(cwe_ids or [])
+                catalog_entry.cwe_status = cwe_status
                 updated = True
+
+            # ALWAYS re-derive Two-Path OWASP from this rule's approved CWEs + evidence
+            f_cat = norm.get("finding_category") or "vulnerability"
+            fresh_ow_web = resolve_evidence_based_owasp(
+                vuln_data, catalog_entry.cwe_ids or [], is_api_context=False, finding_category=f_cat
+            )
+            fresh_ow_api = resolve_evidence_based_owasp(
+                vuln_data, catalog_entry.cwe_ids or [], is_api_context=True, finding_category=f_cat
+            )
+            if (
+                list(catalog_entry.owasp_2025_categories or []) != fresh_ow_web["owasp_2025_categories"]
+                or list(catalog_entry.owasp_2021_categories or []) != fresh_ow_web["owasp_2021_categories"]
+                or list(catalog_entry.owasp_api_2023_categories or []) != fresh_ow_api["owasp_api_2023_categories"]
+                or catalog_entry.owasp_mapping_source != fresh_ow_web["owasp_mapping_source"]
+                or catalog_entry.owasp_mapping_version != fresh_ow_web["owasp_mapping_version"]
+                or catalog_entry.owasp_status != fresh_ow_web["owasp_status"]
+            ):
+                catalog_entry.owasp_2025_categories = fresh_ow_web["owasp_2025_categories"]
+                catalog_entry.owasp_2021_categories = fresh_ow_web["owasp_2021_categories"]
+                catalog_entry.owasp_api_2023_categories = fresh_ow_api["owasp_api_2023_categories"]
+                catalog_entry.owasp_category = fresh_ow_web["owasp_primary"][:255] if fresh_ow_web["owasp_primary"] else None
+                catalog_entry.owasp_api_category = fresh_ow_api["owasp_api_2023"][:255] if fresh_ow_api["owasp_api_2023"] else None
+                catalog_entry.owasp_mapping_version = fresh_ow_web["owasp_mapping_version"]
+                catalog_entry.owasp_mapping_source = fresh_ow_web["owasp_mapping_source"]
+                catalog_entry.owasp_status = fresh_ow_web["owasp_status"]
+                updated = True
+
+            if catalog_entry.enrichment_status != enrichment_status or catalog_entry.enrichment_source != enrichment_source:
+                catalog_entry.enrichment_status = enrichment_status
+                catalog_entry.enrichment_source = enrichment_source
+                updated = True
+
+            prov_cur = dict(catalog_entry.source_provenance or {})
+            ow_prov_new = {
+                "owasp_mapping_version": catalog_entry.owasp_mapping_version,
+                "owasp_mapping_source": catalog_entry.owasp_mapping_source,
+                "owasp_mapping_method": fresh_ow_web.get("owasp_mapping_method"),
+                "owasp_status": catalog_entry.owasp_status,
+            }
+            if (
+                prov_cur.get("cwe") != cwe_prov_payload
+                or prov_cur.get("owasp") != ow_prov_new
+                or prov_cur.get("catalog_identity_key") != non_cve_identity_key
+            ):
+                prov_cur["catalog_identity_key"] = non_cve_identity_key
+                prov_cur["cwe"] = cwe_prov_payload
+                prov_cur["owasp"] = ow_prov_new
+                catalog_entry.source_provenance = prov_cur
+                updated = True
+
             if not catalog_entry.standard_remediation and remediation:
                 catalog_entry.standard_remediation = remediation
                 updated = True
@@ -631,6 +749,19 @@ def get_or_create_catalog_entry(
             if updated:
                 db.flush()
         return catalog_entry
+
+    initial_provenance: Optional[Dict[str, Any]] = None
+    if not cve_id:
+        initial_provenance = {
+            "catalog_identity_key": non_cve_identity_key,
+            "cwe": cwe_prov_payload,
+            "owasp": {
+                "owasp_mapping_version": owasp_mapping_version,
+                "owasp_mapping_source": owasp_mapping_source,
+                "owasp_mapping_method": norm.get("owasp_mapping_method"),
+                "owasp_status": owasp_status,
+            },
+        }
 
     catalog_entry = VulnerabilityCatalog(
         cve_id=cve_id,
@@ -674,6 +805,7 @@ def get_or_create_catalog_entry(
         risk_priority=None,
         enrichment_status=enrichment_status,
         enrichment_source=enrichment_source,
+        source_provenance=initial_provenance,
     )
     db.add(catalog_entry)
     db.flush()
@@ -695,16 +827,42 @@ def ingest_vulnerabilities(
         observed_cves: List[str] = []
 
         # Query Stage 2 API assets so OWASP API Security Top 10:2023 is gated on real API context
+        # Normalizes default ports (:443 on https, :80 on http) and extracts same-origin API route prefixes.
+        def _canonical_url_parts(u: str) -> Tuple[str, Tuple[str, str, int], str]:
+            p = urlparse(str(u or "").strip())
+            sch = (p.scheme or "").lower()
+            host = (p.hostname or "").lower()
+            port = p.port or (443 if sch == "https" else (80 if sch == "http" else 0))
+            path = (p.path or "/").rstrip("/").lower() or "/"
+            default_port = (sch == "https" and port == 443) or (sch == "http" and port == 80)
+            netloc_norm = host if (default_port or not port) else f"{host}:{port}"
+            canon_url = f"{sch}://{netloc_norm}{'' if path == '/' else path}" if sch and host else str(u or "").strip().rstrip("/").lower()
+            return canon_url, (sch, host, port), path
+
         api_asset_urls = set()
+        api_origin_prefixes: Dict[Tuple[str, str, int], List[str]] = {}
         try:
             api_rows = (
                 db.query(Assets.url)
                 .filter(Assets.scan_id == scan_id, Assets.is_api.is_(True))
                 .all()
             )
-            api_asset_urls = {r[0].strip().rstrip("/").lower() for r in api_rows if r and r[0]}
+            for r in api_rows:
+                if not r or not r[0]:
+                    continue
+                raw_u = r[0].strip().rstrip("/").lower()
+                api_asset_urls.add(raw_u)
+                canon_u, origin_key, path_norm = _canonical_url_parts(raw_u)
+                api_asset_urls.add(canon_u)
+                m_pref = re.match(r"^(/api(?:/v\d+)?|/v\d+|/graphql|/rest)(?:/|$)", path_norm)
+                if m_pref and origin_key[1]:
+                    pref = m_pref.group(1)
+                    api_origin_prefixes.setdefault(origin_key, [])
+                    if pref not in api_origin_prefixes[origin_key]:
+                        api_origin_prefixes[origin_key].append(pref)
         except Exception:
             api_asset_urls = set()
+            api_origin_prefixes = {}
 
         for vuln in vulnerabilities_list:
             if not isinstance(vuln, dict):
@@ -718,9 +876,27 @@ def ingest_vulnerabilities(
                 or vuln.get("host")
                 or ""
             ).strip()
-            is_api_asset = bool(prelim_url and prelim_url.rstrip("/").lower() in api_asset_urls)
+            canon_prelim, prelim_origin, prelim_path = _canonical_url_parts(prelim_url)
+            is_api_asset = bool(
+                prelim_url
+                and (
+                    prelim_url.rstrip("/").lower() in api_asset_urls
+                    or canon_prelim in api_asset_urls
+                )
+            )
+            has_same_origin_api_prefix = False
+            if prelim_origin in api_origin_prefixes:
+                for pref in api_origin_prefixes[prelim_origin]:
+                    if prelim_path == pref or prelim_path.startswith(pref + "/"):
+                        has_same_origin_api_prefix = True
+                        break
 
-            norm = normalize_vulnerability(vuln, db=db, is_api_asset=is_api_asset)
+            norm = normalize_vulnerability(
+                vuln,
+                db=db,
+                is_api_asset=is_api_asset,
+                has_same_origin_api_prefix=has_same_origin_api_prefix,
+            )
             cve_ids = list(norm.get("cve_ids") or [])
 
             # Create/link independent VulnerabilityCatalog entries for EVERY CVE
@@ -773,12 +949,54 @@ def ingest_vulnerabilities(
             finding_raw = dict(vuln)
             finding_raw["fingerprint"] = norm.get("fingerprint")
             finding_raw["scanner_severity"] = scanner_sev
+            if vuln.get("wapiti_level") is not None:
+                finding_raw["wapiti_level"] = vuln.get("wapiti_level")
+            elif norm.get("wapiti_level") is not None:
+                finding_raw["wapiti_level"] = norm.get("wapiti_level")
             if norm.get("scanner_cvss_score") is not None:
                 finding_raw["scanner_cvss_score"] = norm.get("scanner_cvss_score")
             if norm.get("scanner_cvss_vector"):
                 finding_raw["scanner_cvss_vector"] = norm.get("scanner_cvss_vector")
+            if norm.get("scanner_cvss_version"):
+                finding_raw["scanner_cvss_version"] = norm.get("scanner_cvss_version")
+            if norm.get("scanner_cvss_source"):
+                finding_raw["scanner_cvss_source"] = norm.get("scanner_cvss_source")
+            if norm.get("scanner_cvss_reference_url"):
+                finding_raw["scanner_cvss_reference_url"] = norm.get("scanner_cvss_reference_url")
+            if norm.get("scanner_cvss_trusted") is not None:
+                finding_raw["scanner_cvss_trusted"] = norm.get("scanner_cvss_trusted")
+            if norm.get("scanner_cvss_display_eligible") is not None:
+                finding_raw["scanner_cvss_display_eligible"] = norm.get("scanner_cvss_display_eligible")
+            if norm.get("scanner_cvss_validation_status"):
+                finding_raw["scanner_cvss_validation_status"] = norm.get("scanner_cvss_validation_status")
+            if norm.get("template_version"):
+                finding_raw["template_version"] = norm.get("template_version")
             if norm.get("scanner_epss_score") is not None:
                 finding_raw["scanner_epss_score"] = norm.get("scanner_epss_score")
+            if norm.get("scanner_cwe_ids"):
+                finding_raw["scanner_cwe_ids"] = list(norm.get("scanner_cwe_ids") or [])
+            if norm.get("cwe_mapping_usage") is not None:
+                finding_raw["cwe_mapping_usage"] = norm.get("cwe_mapping_usage")
+            if norm.get("cwe_mapping_source") is not None:
+                finding_raw["cwe_mapping_source"] = norm.get("cwe_mapping_source")
+            if norm.get("cwe_mapping_method") is not None:
+                finding_raw["cwe_mapping_method"] = norm.get("cwe_mapping_method")
+            if norm.get("cwe_review_notes"):
+                finding_raw["cwe_review_notes"] = list(norm.get("cwe_review_notes") or [])
+            if norm.get("cwe_assessments"):
+                finding_raw["cwe_assessments"] = list(norm.get("cwe_assessments") or [])
+            if norm.get("csp_violation_types"):
+                finding_raw["csp_violation_types"] = list(norm.get("csp_violation_types") or [])
+            if norm.get("owasp_mapping_method") is not None:
+                finding_raw["owasp_mapping_method"] = norm.get("owasp_mapping_method")
+            if norm.get("owasp_mappings_detail"):
+                finding_raw["owasp_mappings_detail"] = list(norm.get("owasp_mappings_detail") or [])
+            if norm.get("cve_status") is not None:
+                finding_raw["cve_status"] = norm.get("cve_status")
+            if norm.get("finding_category") is not None:
+                finding_raw["finding_category"] = norm.get("finding_category")
+            if norm.get("api_context_basis") is not None:
+                finding_raw["api_context_basis"] = norm.get("api_context_basis")
 
             finding = VulnerabilityFindings(
                 scan_id=scan_id,
@@ -885,20 +1103,15 @@ def complete_scan_session(
             all_assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
             in_scope_assets_count = sum(1 for a in all_assets if not (a.tech_stack or {}).get("is_third_party"))
             third_party_assets_count = len(all_assets) - in_scope_assets_count
-            findings = db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == scan_id).all()
-            severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-            for f in findings:
-                sev = (f.severity or "info").lower()
-                if sev in severity_counts:
-                    severity_counts[sev] += 1
-                else:
-                    severity_counts["info"] += 1
+            from core.vuln_normalizer import compute_scan_stats_from_db
+
+            op_stats = compute_scan_stats_from_db(db, scan_id)
             session.stats_summary = {
                 "total_assets": len(all_assets),
                 "in_scope_assets": in_scope_assets_count,
                 "third_party_assets": third_party_assets_count,
-                "total_vulnerabilities": len(findings),
-                "severity_counts": severity_counts,
+                "total_vulnerabilities": op_stats["vulnerability_count"],
+                **op_stats,
                 "completed_at": now_utc.isoformat(),
             }
 

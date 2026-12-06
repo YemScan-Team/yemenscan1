@@ -2808,27 +2808,60 @@
             return false;
         }
 
-        // Helper to render CVSS pill badge
-        function renderCvssBadge(score, vector, version, source, status) {
-            if (score === null || score === undefined || score === '' || isNaN(score)) {
-                const label = status === 'PENDING' ? 'قيد الإثراء' : (status === 'NOT_APPLICABLE' ? 'غير منطبق' : 'غير متوفر');
-                return `<span class="cvss-pill cvss-pill-none" title="حالة CVSS: ${escapeHtml(status || 'UNAVAILABLE')}">${label}</span>`;
-            }
-            const s = parseFloat(score);
-            if (isNaN(s)) {
-                return `<span class="cvss-pill cvss-pill-none" title="CVSS غير متوفر">غير متوفر</span>`;
-            }
-            let cls = 'cvss-pill-none';
-            if (s >= 9.0) cls = 'cvss-pill-critical';
-            else if (s >= 7.0) cls = 'cvss-pill-high';
-            else if (s >= 4.0) cls = 'cvss-pill-medium';
-            else if (s > 0) cls = 'cvss-pill-low';
-            else cls = 'cvss-pill-none';
+        // Helper to render CVSS pill badge (strictly separating Reference CVSS vs Nuclei Template CVSS)
+        function renderCvssBadge(score, vector, version, source, status, isStale, scannerOpts) {
+            const naTips = {
+                PENDING: 'قيد جلب التقييم المرجعي الرسمي من المصادر المعتمدة (NVD / CVE Program)',
+                CONFLICT: 'تعارض داخلي في تقييم CVSS المرجعي — لا تُعرض الدرجة المتعارضة كتقييم موثق وتم اعتماد خطورة الأداة الأصلية',
+                NOT_APPLICABLE: 'سجل CVE مرفوض رسمياً (Rejected)'
+            };
+            const st = String(status || 'UNAVAILABLE').toUpperCase();
+            const opts = scannerOpts && typeof scannerOpts === 'object' ? scannerOpts : {};
+            const hasConflict = st === 'CONFLICT' || opts.hasInternalConflict === true;
 
-            const verStr = version ? `v${version}` : '';
-            const srcStr = source ? ` (${source})` : '';
-            const tip = vector ? `${vector}${srcStr} (درجة ${s.toFixed(1)})` : `CVSS ${verStr}${srcStr}: ${s.toFixed(1)}`;
-            return `<span class="cvss-pill ${cls}" title="${escapeHtml(tip)}">⚡ ${verStr ? verStr + ' ' : ''}${s.toFixed(1)}</span>`;
+            if (hasConflict) {
+                return `<span class="cvss-pill cvss-pill-critical" title="${escapeHtml(naTips.CONFLICT)}">CONFLICT</span>`;
+            }
+
+            if (score !== null && score !== undefined && score !== '' && !isNaN(score)) {
+                const s = parseFloat(score);
+                if (!isNaN(s)) {
+                    const stale = isStale === true || st === 'STALE';
+                    let cls = 'cvss-pill-none';
+                    if (s >= 9.0) cls = 'cvss-pill-critical';
+                    else if (s >= 7.0) cls = 'cvss-pill-high';
+                    else if (s >= 4.0) cls = 'cvss-pill-medium';
+                    else if (s > 0) cls = 'cvss-pill-low';
+                    else cls = 'cvss-pill-none';
+
+                    const verStr = version ? `v${version}` : '';
+                    const srcStr = source ? ` (${source})` : '';
+                    const staleTip = stale ? ' — آخر تقييم رسمي معروف (STALE) تعذّر تحديثه' : '';
+                    const tip = (vector ? `${vector}${srcStr} (درجة ${s.toFixed(1)})` : `Reference CVSS ${verStr}${srcStr}: ${s.toFixed(1)}`) + staleTip;
+                    return `<span class="cvss-pill ${cls}" title="${escapeHtml(tip)}">⚡ ${verStr ? verStr + ' ' : ''}${s.toFixed(1)}${stale ? ' STALE' : ''}</span>${source ? `<div style="font-size:0.65rem;color:#94a3b8;margin-top:2px;">${escapeHtml(source)}</div>` : ''}`;
+                }
+            }
+
+            if (st === 'PENDING') {
+                return `<span class="cvss-pill cvss-pill-none" style="color:#7dd3fc;border-color:#0284c7;" title="${escapeHtml(naTips.PENDING)}">قيد الإثراء</span>`;
+            }
+
+            // Scanner-Published CVSS (ONLY from verified official Nuclei template; Reference CVSS remains N/A)
+            const scEligible = opts.displayEligible === true;
+            const scRaw = opts.score;
+            if (scEligible && scRaw !== null && scRaw !== undefined && scRaw !== '' && !isNaN(scRaw)) {
+                const scVal = parseFloat(scRaw);
+                if (!isNaN(scVal)) {
+                    const scVer = opts.version ? `v${opts.version} ` : '';
+                    const scSrc = opts.source || 'ProjectDiscovery nuclei-templates';
+                    const scVec = opts.vector || '';
+                    const tip = `Nuclei Template CVSS (${scSrc}): ${scVec || scVal.toFixed(1)} — Reference CVSS: N/A (${st})`;
+                    return `<span class="cvss-pill" style="background:rgba(79,70,229,0.2);color:#c7d2fe;border:1px dashed #818cf8;font-size:0.72rem;" title="${escapeHtml(tip)}">Nuclei Template CVSS ${scVer}${scVal.toFixed(1)}</span><div style="font-size:0.64rem;color:#94a3b8;margin-top:2px;">Reference: N/A</div>`;
+                }
+            }
+
+            const tip = naTips[st] || 'لا يوجد تقييم CVSS مرجعي منشور ومتحقق منه في المصادر الرسمية (NVD / CVE Program / CNA / ADP)';
+            return `<span class="cvss-pill cvss-pill-none" title="${escapeHtml(tip + ' (' + st + ')')}">N/A</span>`;
         }
 
         async function fetchScanDetails() {
@@ -2946,9 +2979,26 @@
 
                 if (vulnsList.length > 0) {
                     vBody.innerHTML = vulnsList.map(v => {
-                        const effSev = v.effective_severity || v.severity || 'INFO';
-                        const sevClass = 'badge-' + effSev.toLowerCase();
-                        const cvssBadge = renderCvssBadge(v.cvss_score, v.cvss_vector, v.cvss_version, v.cvss_source, v.cvss_status);
+                        const effSevRaw = String(v.effective_severity || v.severity || '').trim().toUpperCase();
+                        const effSev = (effSevRaw === 'INFO' || effSevRaw === 'INFORMATIONAL') ? 'INFORMATIONAL' : (effSevRaw || 'UNKNOWN');
+                        const sevClass = 'badge-' + (effSev === 'INFORMATIONAL' ? 'info' : effSev.toLowerCase());
+                        const sevSrcBadge = `<div style="font-size:0.68rem; color:#94a3b8; margin-top:3px;" title="مصدر التصنيف">${escapeHtml(v.severity_source || 'unknown')}</div>`;
+                        const cvssBadge = renderCvssBadge(
+                            v.cvss_score,
+                            v.cvss_vector,
+                            v.cvss_version,
+                            v.cvss_source,
+                            v.cvss_status,
+                            v.cvss_is_stale,
+                            {
+                                hasInternalConflict: v.has_internal_conflict === true,
+                                displayEligible: v.scanner_cvss_display_eligible === true,
+                                score: v.scanner_cvss_score,
+                                vector: v.scanner_cvss_vector,
+                                version: v.scanner_cvss_version,
+                                source: v.scanner_cvss_source
+                            }
+                        );
                         const cveBadge = v.cve_id ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#38bdf8; background:rgba(56,189,248,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(56,189,248,0.3); font-weight:700;">${escapeHtml(v.cve_id)}</span>` : '';
                         const cweBadge = v.cwe_id ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#c084fc; background:rgba(192,132,252,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(192,132,252,0.3); font-weight:700;">${escapeHtml(v.cwe_id)}</span>` : '';
                         const kevBadge = v.is_cisa_kev === true ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#fecdd3; background:rgba(225,29,72,0.25); padding:1px 6px; border-radius:4px; border:1px solid rgba(244,63,94,0.6); font-weight:800;">⚠️ CISA KEV</span>` : '';
@@ -2974,7 +3024,7 @@
                         const remText = v.remediation ? escapeHtml(v.remediation) : 'راجع التوصيات المرجعية الرسمية.';
                         return `
                             <tr>
-                                <td><span class="badge ${sevClass}">${escapeHtml(effSev)}</span></td>
+                                <td><span class="badge ${sevClass}">${escapeHtml(effSev)}</span>${sevSrcBadge}</td>
                                 <td style="text-align: center;">${cvssBadge}</td>
                                 <td>
                                     <strong>${escapeHtml(v.title)}</strong>
@@ -4277,7 +4327,22 @@
                 body.innerHTML = findings.map(f => {
                     const sev = (f.severity || 'info').toLowerCase();
                     const sevClass = 'badge-' + sev;
-                    const cvss = renderCvssBadge(f.cvss_score, f.cvss_vector);
+                    const cvss = renderCvssBadge(
+                        f.cvss_score,
+                        f.cvss_vector,
+                        f.cvss_version,
+                        f.cvss_source,
+                        f.cvss_status,
+                        f.cvss_is_stale,
+                        {
+                            hasInternalConflict: f.has_internal_conflict === true,
+                            displayEligible: f.scanner_cvss_display_eligible === true,
+                            score: f.scanner_cvss_score,
+                            vector: f.scanner_cvss_vector,
+                            version: f.scanner_cvss_version,
+                            source: f.scanner_cvss_source
+                        }
+                    );
                     const cves = Array.isArray(f.cve_ids) ? f.cve_ids.join(', ') : (f.cve_id || '');
                     const cwes = Array.isArray(f.cwe_ids) ? f.cwe_ids.join(', ') : (f.cwe_id || '');
                     const refs = Array.isArray(f.references) && f.references.length

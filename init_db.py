@@ -379,7 +379,11 @@ def audit_and_quarantine_legacy_catalog(db: Session) -> Dict[str, int]:
     Idempotent across repeated executions.
     """
     from core.cwe_owasp_kb import get_cwe_mapping_assessment, resolve_owasp_for_cwes
-    from core.cvss_validator import normalize_scanner_severity
+    from core.cvss_validator import (
+        normalize_scanner_severity,
+        normalize_wapiti_level,
+        resolve_effective_severity,
+    )
 
     stats = {
         "catalog_rows_audited": 0,
@@ -388,6 +392,11 @@ def audit_and_quarantine_legacy_catalog(db: Session) -> Dict[str, int]:
         "synthetic_test_cves_quarantined": 0,
         "findings_backfilled": 0,
         "findings_severity_repaired": 0,
+        "wapiti_findings_verified_against_raw": 0,
+        "wapiti_findings_repaired_from_raw": 0,
+        "wapiti_unverifiable_no_raw_evidence": 0,
+        "wapiti_unverifiable_ambiguous": 0,
+        "scan_stats_refreshed": 0,
         "cve_links_backfilled": 0,
     }
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -551,53 +560,112 @@ def audit_and_quarantine_legacy_catalog(db: Session) -> Dict[str, int]:
                     row.epss_status = "PENDING"
                 stats["cve_rows_quarantined"] += 1
 
-    # Helper: recover authentic scanner_severity STRICTLY from raw outputs or raw disk files
-    # (NEVER from previously CVSS-inflated `vulnerability_findings.severity` column!)
+    # Helper: recover authentic scanner severity STRICTLY from trusted raw tool outputs on disk
+    # (NEVER from previously inflated `vulnerability_findings.severity` columns).
     import json as _json
-    scans_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scans")
-    _disk_cache: Dict[str, Dict[str, str]] = {}
+    from urllib.parse import urlparse as _urlparse
 
-    def _load_disk_raw_severities(scan_id_val: str) -> Dict[str, str]:
+    scans_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scans")
+    _disk_cache: Dict[str, Dict[str, Any]] = {}
+
+    def _load_disk_raw(scan_id_val: str) -> Dict[str, Any]:
+        """Read-only loader: returns {'wapiti': [occurrence dicts], 'nuclei': {key: SEVERITY}}."""
         if scan_id_val in _disk_cache:
             return _disk_cache[scan_id_val]
-        mapping: Dict[str, str] = {}
+        result: Dict[str, Any] = {"wapiti": [], "wapiti_found": False, "nuclei": {}}
         sdir = os.path.join(scans_root, str(scan_id_val or ""))
         if os.path.isdir(sdir):
-            wap_path = os.path.join(sdir, "wapiti_raw.json")
-            if os.path.isfile(wap_path):
-                try:
-                    with open(wap_path, "r", encoding="utf-8", errors="replace") as fh:
-                        wdata = _json.load(fh)
-                    for cat_name, occs in (wdata.get("vulnerabilities") or {}).items():
-                        if isinstance(occs, list) and occs:
-                            lvl = occs[0].get("level", 1)
-                            lvl_sev = "CRITICAL" if lvl >= 4 else ("HIGH" if lvl == 3 else ("MEDIUM" if lvl == 2 else "LOW"))
-                            mapping[str(cat_name).strip().lower()] = lvl_sev
-                except Exception:
-                    pass
-            nuc_path = os.path.join(sdir, "nuclei_raw.jsonl")
-            if os.path.isfile(nuc_path):
-                try:
-                    with open(nuc_path, "r", encoding="utf-8", errors="replace") as fh:
-                        for line in fh:
-                            line = line.strip()
-                            if not line:
+            for rel in (os.path.join("raw_evidence", "wapiti_raw.json"), "wapiti_raw.json"):
+                wap_path = os.path.join(sdir, rel)
+                if os.path.isfile(wap_path):
+                    try:
+                        with open(wap_path, "r", encoding="utf-8", errors="replace") as fh:
+                            wdata = _json.load(fh)
+                        result["wapiti_found"] = True
+                        for bucket in ("vulnerabilities", "anomalies", "additionals"):
+                            bmap = wdata.get(bucket) or {}
+                            if not isinstance(bmap, dict):
                                 continue
-                            rec = _json.loads(line)
-                            info = rec.get("info") if isinstance(rec.get("info"), dict) else {}
-                            sev = info.get("severity")
-                            tid = str(rec.get("template-id") or "").strip().lower()
-                            name = str(info.get("name") or "").strip().lower()
-                            if sev:
-                                norm_s = normalize_scanner_severity(sev)
-                                if tid:
-                                    mapping[tid] = norm_s
-                                if name:
-                                    mapping[name] = norm_s
-                except Exception:
-                    pass
-        _disk_cache[scan_id_val] = mapping
-        return mapping
+                            for cat_name, occs in bmap.items():
+                                if not isinstance(occs, list):
+                                    continue
+                                for occ in occs:
+                                    if not isinstance(occ, dict):
+                                        continue
+                                    lvl, sev = normalize_wapiti_level(occ.get("level"))
+                                    result["wapiti"].append({
+                                        "category": str(cat_name).strip(),
+                                        "path": str(occ.get("path") or "").strip(),
+                                        "parameter": str(occ.get("parameter") or "").strip(),
+                                        "level": lvl,
+                                        "severity": sev,
+                                        "source_file": rel,
+                                    })
+                        break
+                    except Exception:
+                        pass
+            for rel in (os.path.join("raw_evidence", "nuclei_raw.jsonl"), "nuclei_raw.jsonl"):
+                nuc_path = os.path.join(sdir, rel)
+                if os.path.isfile(nuc_path):
+                    try:
+                        with open(nuc_path, "r", encoding="utf-8", errors="replace") as fh:
+                            for line in fh:
+                                line = line.strip()
+                                if not line:
+                                    continue
+                                rec = _json.loads(line)
+                                info = rec.get("info") if isinstance(rec.get("info"), dict) else {}
+                                sev = info.get("severity")
+                                tid = str(rec.get("template-id") or "").strip().lower()
+                                name = str(info.get("name") or "").strip().lower()
+                                if sev:
+                                    norm_s = normalize_scanner_severity(sev)
+                                    if tid:
+                                        result["nuclei"][tid] = norm_s
+                                    if name:
+                                        result["nuclei"][name] = norm_s
+                        break
+                    except Exception:
+                        pass
+        _disk_cache[scan_id_val] = result
+        return result
+
+    def _norm_path(p: Any) -> str:
+        p = str(p or "").strip()
+        if "://" in p:
+            p = _urlparse(p).path
+        return p.rstrip("/") or "/"
+
+    def _wapiti_raw_match(f_row, raw_dict):
+        """Returns (status, level, severity, source_file); status in verified/ambiguous/none."""
+        li = raw_dict.get("wapiti_level")
+        if isinstance(li, int) and not isinstance(li, bool):
+            lvl, sev = normalize_wapiti_level(li)
+            if lvl is not None:
+                return "verified", lvl, sev, "raw_output.wapiti_level"
+        disk = _load_disk_raw(f_row.scan_id)
+        if not disk["wapiti_found"]:
+            return "none", None, None, None
+        category = str(raw_dict.get("wapiti_category") or raw_dict.get("source_rule") or "").strip()
+        ev = raw_dict.get("source_evidence") if isinstance(raw_dict.get("source_evidence"), dict) else {}
+        path = _norm_path(ev.get("path") or f_row.affected_url or raw_dict.get("url"))
+        param = str(ev.get("parameter") or "").strip()
+        if not category:
+            return "none", None, None, None
+        cands = [
+            o for o in disk["wapiti"]
+            if o["category"].lower() == category.lower() and _norm_path(o["path"]) == path
+        ]
+        if param:
+            narrowed = [o for o in cands if o["parameter"] == param]
+            cands = narrowed or cands
+        if not cands:
+            return "none", None, None, None
+        levels = {o["level"] for o in cands}
+        if len(levels) != 1 or None in levels:
+            return "ambiguous", None, None, None
+        lvl = next(iter(levels))
+        return "verified", lvl, cands[0]["severity"], cands[0]["source_file"]
 
     # Backfill / repair scanner_severity & effective_severity & FindingCVELink on existing findings
     findings = db.query(VulnerabilityFindings).all()
@@ -609,48 +677,83 @@ def audit_and_quarantine_legacy_catalog(db: Session) -> Dict[str, int]:
     for f in findings:
         raw = f.raw_output if isinstance(f.raw_output, dict) else {}
         info_obj = raw.get("info") if isinstance(raw.get("info"), dict) else {}
-
-        # Strict raw-output priority (NEVER reading inflated f.severity!)
-        raw_orig_sev = (
-            raw.get("source_severity")
-            or raw.get("severity")
-            or info_obj.get("severity")
-        )
-        recovered_sev = normalize_scanner_severity(raw_orig_sev) if raw_orig_sev else None
-        if not recovered_sev or recovered_sev == "UNKNOWN":
-            disk_map = _load_disk_raw_severities(f.scan_id)
-            cat_obj = catalog_by_id.get(f.catalog_id)
-            for lookup_key in (
-                str(raw.get("source_rule") or "").strip().lower(),
-                str(raw.get("template_id") or raw.get("id") or "").strip().lower(),
-                str(raw.get("title") or (cat_obj.title if cat_obj else "") or "").strip().lower(),
-            ):
-                if lookup_key and lookup_key in disk_map:
-                    recovered_sev = disk_map[lookup_key]
-                    break
-        if not recovered_sev:
-            recovered_sev = "UNKNOWN"
-
+        is_wapiti = "wapiti" in str(f.source or "").lower()
         cat = catalog_by_id.get(f.catalog_id)
-        has_verified_cvss = bool(cat and cat.cve_id and cat.cvss_status == "VERIFIED" and cat.cvss_severity)
+
+        recovered_sev = None
+        if is_wapiti:
+            status, w_lvl, w_sev, w_src = _wapiti_raw_match(f, raw)
+            if status == "verified":
+                recovered_sev = w_sev
+                stats["wapiti_findings_verified_against_raw"] += 1
+                prev_sev = f.scanner_severity
+                if prev_sev and prev_sev != w_sev:
+                    history = list(raw.get("severity_audit_history") or [])
+                    history.append({
+                        "repaired_at": now_iso,
+                        "reason": "restore_official_wapiti_3.3.2_level_mapping",
+                        "previous_scanner_severity": prev_sev,
+                        "previous_effective_severity": f.effective_severity,
+                        "repaired_scanner_severity": w_sev,
+                        "recovered_wapiti_level": w_lvl,
+                        "evidence_source": w_src,
+                    })
+                    raw = {**raw, "severity_audit_history": history}
+                    stats["wapiti_findings_repaired_from_raw"] += 1
+                if raw.get("wapiti_level") != w_lvl or raw.get("scanner_severity") != w_sev:
+                    raw = {
+                        **raw,
+                        "wapiti_level": w_lvl,
+                        "scanner_severity": w_sev,
+                        "source_severity": w_sev,
+                        "severity": w_sev,
+                    }
+                f.raw_output = raw
+            elif status == "ambiguous":
+                stats["wapiti_unverifiable_ambiguous"] += 1
+            else:
+                stats["wapiti_unverifiable_no_raw_evidence"] += 1
+        else:
+            raw_orig_sev = (
+                raw.get("source_severity")
+                or raw.get("severity")
+                or info_obj.get("severity")
+            )
+            recovered_sev = normalize_scanner_severity(raw_orig_sev) if raw_orig_sev else None
+            if not recovered_sev or recovered_sev == "UNKNOWN":
+                disk_map = _load_disk_raw(f.scan_id)["nuclei"]
+                for lookup_key in (
+                    str(raw.get("source_rule") or "").strip().lower(),
+                    str(raw.get("template_id") or raw.get("id") or "").strip().lower(),
+                    str(raw.get("title") or (cat.title if cat else "") or "").strip().lower(),
+                ):
+                    if lookup_key and lookup_key in disk_map:
+                        recovered_sev = disk_map[lookup_key]
+                        break
+            if not recovered_sev:
+                recovered_sev = "UNKNOWN"
 
         if not f.scanner_severity:
-            f.scanner_severity = recovered_sev
+            f.scanner_severity = recovered_sev or "UNKNOWN"
             stats["findings_backfilled"] += 1
-        elif recovered_sev != "UNKNOWN" and f.scanner_severity != recovered_sev:
+        elif recovered_sev and recovered_sev != "UNKNOWN" and f.scanner_severity != recovered_sev:
             f.scanner_severity = recovered_sev
             stats["findings_severity_repaired"] += 1
 
-        if has_verified_cvss:
-            f.effective_severity = cat.cvss_severity.upper()
-            f.severity = cat.cvss_severity.upper()
-            f.severity_source = f"official_cvss_v{cat.cvss_version or '3.1'}_{cat.cvss_source or 'nvd'}"
-        else:
-            f.effective_severity = f.scanner_severity
-            # Synchronize legacy `severity` column to authentic scanner_severity on unverified/non-CVE rows
-            if f.scanner_severity != "UNKNOWN":
-                f.severity = f.scanner_severity
-            f.severity_source = f"scanner_{(f.source or 'unknown').strip().lower().replace(' ', '_')}"
+        prov_cvss = (cat.source_provenance or {}).get("cvss", {}) if cat and isinstance(cat.source_provenance, dict) else {}
+        eff = resolve_effective_severity(
+            scanner_severity=f.scanner_severity,
+            tool_source=f.source,
+            cvss_status=cat.cvss_status if (cat and cat.cve_id) else None,
+            cvss_severity=cat.cvss_severity if (cat and cat.cve_id) else None,
+            cvss_version=cat.cvss_version if cat else None,
+            cvss_source=cat.cvss_source if cat else None,
+            has_internal_conflict=bool(prov_cvss.get("has_internal_conflict", False)),
+        )
+        f.effective_severity = eff["effective_severity"]
+        compat = eff["effective_severity"].lower()
+        f.severity = "info" if compat == "informational" else compat
+        f.severity_source = eff["severity_source"]
 
         if cat and cat.cve_id and (f.id, cat.cve_id) not in existing_links:
             db.add(FindingCVELink(
@@ -662,6 +765,22 @@ def audit_and_quarantine_legacy_catalog(db: Session) -> Dict[str, int]:
             existing_links.add((f.id, cat.cve_id))
             stats["cve_links_backfilled"] += 1
 
+    db.commit()
+
+    # Refresh operational stats_summary (excludes QUARANTINED_TEST) on every scan having findings
+    from core.vuln_normalizer import compute_scan_stats_from_db
+
+    scan_ids = {f.scan_id for f in findings if f.scan_id}
+    for sid in scan_ids:
+        sess = db.query(ScanSessions).filter(ScanSessions.scan_id == sid).first()
+        if not sess:
+            continue
+        op = compute_scan_stats_from_db(db, sid)
+        summary = dict(sess.stats_summary or {})
+        summary.update(op)
+        summary["total_vulnerabilities"] = op["vulnerability_count"]
+        sess.stats_summary = summary
+        stats["scan_stats_refreshed"] += 1
     db.commit()
     logger.info("Legacy enrichment audit & quarantine complete: %s", stats)
     return stats
