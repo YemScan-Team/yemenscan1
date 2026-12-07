@@ -34,7 +34,7 @@ from models.user import User
 from core.target_validator import validate_standalone_target, TargetValidationError
 from core.tasks import dispatch_standalone_tool, BrokerConnectionError
 from core.session import get_status, get_session_dir
-from core.execution_engine import get_tools_readiness_status
+from core.standalone_tools.common import get_tools_readiness_status
 from core.db_service import (
     create_target_and_session,
     save_discovered_assets,
