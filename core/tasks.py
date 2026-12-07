@@ -19,7 +19,6 @@ from core.execution_engine import (
     run_stage2_pipeline,
     run_stage3_pipeline,
     run_tool_in_session,
-    run_standalone_subfinder,
     run_standalone_naabu,
     run_standalone_httpx,
     run_standalone_kiterunner,
@@ -163,6 +162,7 @@ def celery_run_standalone_tool(
 
     try:
         if tool_clean == "subfinder":
+            from core.standalone_tools.subfinder_standalone import run_standalone_subfinder
             res = run_standalone_subfinder(domain=str(clean_target), session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "naabu":
             ports = opts.get("ports")

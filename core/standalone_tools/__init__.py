@@ -22,6 +22,11 @@ from core.standalone_tools.common import (
     resolve_standalone_work_dir,
     update_standalone_status,
 )
+from core.standalone_tools.subfinder_standalone import (
+    normalize_and_validate_subdomain,
+    parse_subfinder_output,
+    run_standalone_subfinder,
+)
 
 __all__ = [
     "STANDALONE_DIR",
@@ -37,4 +42,7 @@ __all__ = [
     "clear_readiness_cache",
     "is_docker_image_present",
     "get_tools_readiness_status",
+    "normalize_and_validate_subdomain",
+    "parse_subfinder_output",
+    "run_standalone_subfinder",
 ]
