@@ -13,19 +13,6 @@ import logging
 from typing import Optional, Dict, Any
 
 from core.celery_app import celery_app, is_celery_broker_reachable
-from core.pipeline import run_full_pipeline
-from core.execution_engine import (
-    run_stage1_pipeline,
-    run_stage2_pipeline,
-    run_stage3_pipeline,
-    run_tool_in_session,
-    run_standalone_subfinder,
-    run_standalone_naabu,
-    run_standalone_httpx,
-    run_standalone_kiterunner,
-    run_standalone_nuclei,
-    run_standalone_wapiti,
-)
 from core.session import (
     create_standalone_session,
     get_session_dir,
@@ -43,7 +30,7 @@ class BrokerConnectionError(Exception):
     pass
 
 
-ALLOWED_STANDALONE_TOOLS = {"subfinder", "naabu", "httpx", "kiterunner", "nuclei", "wapiti"}
+ALLOWED_STANDALONE_TOOLS = {"subfinder", "naabu", "httpx", "kiterunner", "nuclei", "wapiti", "origin"}
 ALLOWED_STANDALONE_OPTIONS = {"ports", "severity", "category", "tags", "modules", "profile", "targets"}
 
 
@@ -56,6 +43,7 @@ ALLOWED_STANDALONE_OPTIONS = {"ports", "severity", "category", "tags", "modules"
                  soft_time_limit=1800, time_limit=2400)
 def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str = "safe", resume: bool = False):
     """Executes the full pipeline via Celery worker and ingests into DB."""
+    from core.pipeline import run_full_pipeline
     logger.info("[Celery Worker] Starting full scan (resume=%s) for %s (Scan ID: %s, Profile: %s)", resume, domain, scan_id, scan_profile)
     try:
         run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
@@ -78,12 +66,14 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage1_discovery")
 def celery_run_stage1(self, scan_id: str, domain: str):
     """Executes stage 1 (Discovery) via Celery worker."""
+    from core.execution_engine import run_stage1_pipeline
     return run_stage1_pipeline(scan_id, domain)
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage2_web_probing")
 def celery_run_stage2(self, scan_id: str):
     """Executes stage 2 (Web Probing) via Celery worker."""
+    from core.execution_engine import run_stage2_pipeline
     return run_stage2_pipeline(scan_id)
 
 
@@ -98,12 +88,14 @@ def celery_run_stage3(self, scan_id: str, scan_profile: str = "safe"):
                       Note: deep profile overrides soft_time_limit/time_limit
                       at dispatch time via apply_async(kwargs).
     """
+    from core.execution_engine import run_stage3_pipeline
     return run_stage3_pipeline(scan_id, scan_profile=scan_profile)
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.tool_in_session")
 def celery_run_tool(self, scan_id: str, tool_name: str, options: Dict[str, Any]):
     """Executes an individual tool in a session via Celery worker."""
+    from core.execution_engine import run_tool_in_session
     return run_tool_in_session(scan_id, tool_name, options)
 
 
@@ -163,25 +155,30 @@ def celery_run_standalone_tool(
 
     try:
         if tool_clean == "subfinder":
+            from core.standalone_tools.subfinder_standalone import run_standalone_subfinder
             res = run_standalone_subfinder(domain=str(clean_target), session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "naabu":
+            from core.standalone_tools.naabu_standalone import run_standalone_naabu
             ports = opts.get("ports")
             res = run_standalone_naabu(target=str(clean_target), ports=ports, session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "httpx":
+            from core.standalone_tools.httpx_standalone import run_standalone_httpx
             targets = clean_target if isinstance(clean_target, list) else [str(clean_target)]
             res = run_standalone_httpx(targets=targets, session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "kiterunner":
+            from core.standalone_tools.kiterunner_standalone import run_standalone_kiterunner
             res = run_standalone_kiterunner(target_url=str(clean_target), session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "nuclei":
+            from core.standalone_tools import run_standalone_nuclei_task
             if opts.get("profile") == "independent_catalog":
-                res = run_standalone_nuclei(
+                res = run_standalone_nuclei_task(
                     target_url=str(clean_target),
                     session_dir=session_dir,
                     scan_id=scan_id,
                     options=opts,
                 )
             else:
-                res = run_standalone_nuclei(
+                res = run_standalone_nuclei_task(
                     target_url=str(clean_target),
                     severity=opts.get("severity"),
                     category=opts.get("category"),
@@ -190,12 +187,20 @@ def celery_run_standalone_tool(
                     scan_id=scan_id,
                 )
         elif tool_clean == "wapiti":
+            from core.standalone_tools.wapiti_standalone import run_standalone_wapiti
             res = run_standalone_wapiti(
                 target_url=str(clean_target),
                 modules=opts.get("modules"),
                 profile=opts.get("profile", "safe"),
                 session_dir=session_dir,
                 scan_id=scan_id
+            )
+        elif tool_clean == "origin":
+            from core.standalone_tools.origin_standalone import run_standalone_origin_recon
+            res = run_standalone_origin_recon(
+                domain=str(clean_target),
+                session_dir=session_dir,
+                scan_id=scan_id,
             )
         else:
             raise ValueError(f"Unhandled tool: {tool_clean}")
@@ -401,6 +406,7 @@ def dispatch_stage1(scan_id: str, domain: str, background_tasks=None) -> str:
             return "celery"
         except Exception:
             pass
+    from core.execution_engine import run_stage1_pipeline
     if background_tasks:
         background_tasks.add_task(run_stage1_pipeline, scan_id, domain)
     else:
@@ -416,6 +422,7 @@ def dispatch_stage2(scan_id: str, background_tasks=None) -> str:
             return "celery"
         except Exception:
             pass
+    from core.execution_engine import run_stage2_pipeline
     if background_tasks:
         background_tasks.add_task(run_stage2_pipeline, scan_id)
     else:
@@ -458,6 +465,7 @@ def dispatch_stage3(scan_id: str, scan_profile: str = "safe", background_tasks=N
             return "celery"
         except Exception:
             pass
+    from core.execution_engine import run_stage3_pipeline
     if background_tasks:
         background_tasks.add_task(run_stage3_pipeline, scan_id, scan_profile)
     else:
@@ -473,6 +481,7 @@ def dispatch_tool(scan_id: str, tool_name: str, options: Dict[str, Any], backgro
             return "celery"
         except Exception:
             pass
+    from core.execution_engine import run_tool_in_session
     if background_tasks:
         background_tasks.add_task(run_tool_in_session, scan_id, tool_name, options)
     else:
@@ -483,6 +492,7 @@ def dispatch_tool(scan_id: str, tool_name: str, options: Dict[str, Any], backgro
 def _execute_full_scan_fallback(domain: str, scan_id: str, scan_profile: str = "safe", resume: bool = False):
     """In-process execution of full scan with DB ingestion."""
     try:
+        from core.pipeline import run_full_pipeline
         run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
         try:
             with SessionLocal() as db:
