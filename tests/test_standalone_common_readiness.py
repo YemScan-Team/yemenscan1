@@ -190,7 +190,7 @@ class TestStandaloneCommonReadiness(unittest.TestCase):
         )
         self.assertEqual(proc.stdout.strip(), "[]", f"Forbidden imports pulled in: {proc.stdout}")
 
-    @patch("routers.standalone_tools.get_tools_readiness_status")
+    @patch("routers.standalone.hub_router.get_tools_readiness_status")
     def test_08_api_tools_status_uses_isolated_readiness_function(self, mock_readiness):
         from fastapi.testclient import TestClient
         from main import app
