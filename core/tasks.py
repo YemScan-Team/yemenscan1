@@ -19,7 +19,6 @@ from core.execution_engine import (
     run_stage2_pipeline,
     run_stage3_pipeline,
     run_tool_in_session,
-    run_standalone_naabu,
     run_standalone_httpx,
     run_standalone_kiterunner,
     run_standalone_nuclei,
@@ -165,6 +164,7 @@ def celery_run_standalone_tool(
             from core.standalone_tools.subfinder_standalone import run_standalone_subfinder
             res = run_standalone_subfinder(domain=str(clean_target), session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "naabu":
+            from core.standalone_tools.naabu_standalone import run_standalone_naabu
             ports = opts.get("ports")
             res = run_standalone_naabu(target=str(clean_target), ports=ports, session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "httpx":

@@ -35,6 +35,7 @@ from core.target_validator import validate_standalone_target, TargetValidationEr
 from core.tasks import dispatch_standalone_tool, BrokerConnectionError
 from core.session import get_status, get_session_dir
 from core.standalone_tools.common import get_tools_readiness_status
+from core.standalone_tools.naabu_standalone import validate_and_normalize_ports
 from core.db_service import (
     create_target_and_session,
     save_discovered_assets,
@@ -123,7 +124,10 @@ def run_standalone_naabu_endpoint(req: StandaloneNaabuReq, current_user: User = 
     except TargetValidationError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     try:
-        opts = {"ports": req.ports} if req.ports else {}
+        opts = {}
+        if req.ports is not None and req.ports.strip():
+            _, _, normalized_ports = validate_and_normalize_ports(req.ports)
+            opts["ports"] = normalized_ports
         return dispatch_standalone_tool("naabu", clean_target, options=opts, owner_id=current_user.id)
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))

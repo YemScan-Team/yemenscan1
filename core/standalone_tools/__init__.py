@@ -27,6 +27,13 @@ from core.standalone_tools.subfinder_standalone import (
     parse_subfinder_output,
     run_standalone_subfinder,
 )
+from core.standalone_tools.naabu_standalone import (
+    DEFAULT_STANDALONE_NAABU_PORTS,
+    MAX_STANDALONE_PORTS_COUNT,
+    parse_naabu_output,
+    run_standalone_naabu,
+    validate_and_normalize_ports,
+)
 
 __all__ = [
     "STANDALONE_DIR",
@@ -45,4 +52,9 @@ __all__ = [
     "normalize_and_validate_subdomain",
     "parse_subfinder_output",
     "run_standalone_subfinder",
+    "DEFAULT_STANDALONE_NAABU_PORTS",
+    "MAX_STANDALONE_PORTS_COUNT",
+    "validate_and_normalize_ports",
+    "parse_naabu_output",
+    "run_standalone_naabu",
 ]
