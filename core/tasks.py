@@ -20,7 +20,6 @@ from core.execution_engine import (
     run_stage3_pipeline,
     run_tool_in_session,
     run_standalone_nuclei,
-    run_standalone_wapiti,
 )
 from core.session import (
     create_standalone_session,
@@ -190,6 +189,7 @@ def celery_run_standalone_tool(
                     scan_id=scan_id,
                 )
         elif tool_clean == "wapiti":
+            from core.standalone_tools.wapiti_standalone import run_standalone_wapiti
             res = run_standalone_wapiti(
                 target_url=str(clean_target),
                 modules=opts.get("modules"),

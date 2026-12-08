@@ -47,6 +47,13 @@ from core.standalone_tools.kiterunner_standalone import (
     parse_kiterunner_output,
     run_standalone_kiterunner,
 )
+from core.standalone_tools.wapiti_standalone import (
+    ALLOWED_WAPITI_MODULES,
+    deduplicate_wapiti_findings,
+    parse_wapiti_json_output,
+    run_standalone_wapiti,
+    validate_and_normalize_wapiti_modules,
+)
 
 __all__ = [
     "STANDALONE_DIR",
@@ -79,4 +86,9 @@ __all__ = [
     "filter_spurious_api_endpoints",
     "parse_kiterunner_output",
     "run_standalone_kiterunner",
+    "ALLOWED_WAPITI_MODULES",
+    "validate_and_normalize_wapiti_modules",
+    "parse_wapiti_json_output",
+    "deduplicate_wapiti_findings",
+    "run_standalone_wapiti",
 ]

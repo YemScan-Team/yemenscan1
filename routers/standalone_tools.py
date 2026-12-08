@@ -36,6 +36,7 @@ from core.tasks import dispatch_standalone_tool, BrokerConnectionError
 from core.session import get_status, get_session_dir
 from core.standalone_tools.common import get_tools_readiness_status
 from core.standalone_tools.naabu_standalone import validate_and_normalize_ports
+from core.standalone_tools.wapiti_standalone import validate_and_normalize_wapiti_modules
 from core.db_service import (
     create_target_and_session,
     save_discovered_assets,
@@ -205,9 +206,10 @@ def run_standalone_wapiti_endpoint(req: StandaloneWapitiReq, current_user: User 
     _VALID_PROFILES = {"safe", "dast_light", "deep"}
     prof = req.profile if req.profile in _VALID_PROFILES else "safe"
     opts = {"profile": prof}
-    if req.modules:
-        opts["modules"] = req.modules
     try:
+        if req.modules is not None and req.modules.strip():
+            _, _, normalized_modules = validate_and_normalize_wapiti_modules(req.modules, profile=prof)
+            opts["modules"] = normalized_modules
         return dispatch_standalone_tool("wapiti", clean_target, options=opts, owner_id=current_user.id)
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))
