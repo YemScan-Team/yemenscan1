@@ -54,6 +54,12 @@ from core.standalone_tools.wapiti_standalone import (
     run_standalone_wapiti,
     validate_and_normalize_wapiti_modules,
 )
+from core.standalone_tools.origin_standalone import (
+    detect_waf_presence,
+    is_ip_in_cdn,
+    run_standalone_origin_recon,
+    verify_origin_ip,
+)
 
 __all__ = [
     "STANDALONE_DIR",
@@ -91,4 +97,8 @@ __all__ = [
     "parse_wapiti_json_output",
     "deduplicate_wapiti_findings",
     "run_standalone_wapiti",
+    "is_ip_in_cdn",
+    "detect_waf_presence",
+    "verify_origin_ip",
+    "run_standalone_origin_recon",
 ]

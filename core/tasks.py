@@ -38,7 +38,7 @@ class BrokerConnectionError(Exception):
     pass
 
 
-ALLOWED_STANDALONE_TOOLS = {"subfinder", "naabu", "httpx", "kiterunner", "nuclei", "wapiti"}
+ALLOWED_STANDALONE_TOOLS = {"subfinder", "naabu", "httpx", "kiterunner", "nuclei", "wapiti", "origin"}
 ALLOWED_STANDALONE_OPTIONS = {"ports", "severity", "category", "tags", "modules", "profile", "targets"}
 
 
@@ -196,6 +196,13 @@ def celery_run_standalone_tool(
                 profile=opts.get("profile", "safe"),
                 session_dir=session_dir,
                 scan_id=scan_id
+            )
+        elif tool_clean == "origin":
+            from core.standalone_tools.origin_standalone import run_standalone_origin_recon
+            res = run_standalone_origin_recon(
+                domain=str(clean_target),
+                session_dir=session_dir,
+                scan_id=scan_id,
             )
         else:
             raise ValueError(f"Unhandled tool: {tool_clean}")

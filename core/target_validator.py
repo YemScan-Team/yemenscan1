@@ -523,6 +523,23 @@ def validate_standalone_target(tool_name: str, target: Any) -> Any:
             raise TargetValidationError(f"النطاق '{dom}' غير مصرح به (نطاق داخلي أو محلي).", status_code=400)
         return dom
 
+    elif t_clean == "origin":
+        if not isinstance(target, str):
+            raise TargetValidationError("هدف Origin Recon يجب أن يكون اسم نطاق نصي صالح.", status_code=400)
+        dom = sanitize_domain_input(target)
+        validate_domain_syntax(dom)
+        try:
+            ipaddress.ip_address(dom)
+            raise TargetValidationError("أداة Origin Recon تقبل أسماء النطاقات فقط ولا تقبل عناوين IP مباشرة.", status_code=400)
+        except ValueError:
+            pass
+        if any(dom.endswith(f".{p}") or dom == p for p in BLOCKED_PSEUDO_TLDS) and not is_authorized_local_target(dom):
+            raise TargetValidationError(f"النطاق '{dom}' غير مصرح به (نطاق داخلي أو محلي).", status_code=400)
+        is_safe, reason = is_safe_host_or_ip(dom)
+        if not is_safe:
+            raise TargetValidationError(f"هدف Origin Recon غير مسموح به أمنياً: {reason}", status_code=400)
+        return dom
+
     elif t_clean == "naabu":
         if not isinstance(target, str):
             raise TargetValidationError("هدف Naabu يجب أن يكون اسم نطاق أو عنوان IP عام.", status_code=400)
