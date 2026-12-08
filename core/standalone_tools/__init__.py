@@ -40,6 +40,13 @@ from core.standalone_tools.httpx_standalone import (
     parse_httpx_output,
     run_standalone_httpx,
 )
+from core.standalone_tools.kiterunner_standalone import (
+    filter_spurious_api_endpoints,
+    normalize_endpoint_url,
+    normalize_kiterunner_input,
+    parse_kiterunner_output,
+    run_standalone_kiterunner,
+)
 
 __all__ = [
     "STANDALONE_DIR",
@@ -67,4 +74,9 @@ __all__ = [
     "normalize_web_url",
     "parse_httpx_output",
     "run_standalone_httpx",
+    "normalize_kiterunner_input",
+    "normalize_endpoint_url",
+    "filter_spurious_api_endpoints",
+    "parse_kiterunner_output",
+    "run_standalone_kiterunner",
 ]
