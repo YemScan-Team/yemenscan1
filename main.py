@@ -106,8 +106,8 @@ from core.execution_engine import (
     run_stage2_pipeline,
     run_stage3_pipeline,
     run_tool_in_session,
-    get_tools_readiness_status,
 )
+from core.standalone_tools.common import get_tools_readiness_status
 
 tags_metadata = [
     {

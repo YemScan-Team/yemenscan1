@@ -7,6 +7,9 @@ modules (stage1_discovery, stage2_web_probing, stage3_vulnerabilities,
 pipeline, sequential_execution_planner, or execution_engine).
 """
 
+from typing import Any, Dict, Optional
+import uuid
+
 from core.standalone_tools.common import (
     HTTPX_DOCKER_IMAGE,
     KITERUNNER_DOCKER_IMAGE,
@@ -61,6 +64,43 @@ from core.standalone_tools.origin_standalone import (
     verify_origin_ip,
 )
 
+
+def run_standalone_nuclei_task(
+    target_url: str,
+    severity: Optional[str] = None,
+    category: Optional[str] = None,
+    tags: Optional[str] = None,
+    session_dir: Optional[str] = None,
+    scan_id: Optional[str] = None,
+    options: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Isolated standalone Nuclei task entrypoint.
+    Delegates directly to `core.nuclei_standalone` without touching
+    `core.execution_engine` or `core.stage3_vulnerabilities`.
+    """
+    run_id = scan_id or f"nuclei_{uuid.uuid4().hex[:8]}"
+    if (options or {}).get("profile") == "independent_catalog" and session_dir:
+        from core.nuclei_standalone import run_catalog_nuclei_scan
+        return run_catalog_nuclei_scan(session_dir=session_dir, scan_id=run_id)
+
+    from core.nuclei_standalone import run_standalone_nuclei as _run_legacy_nuclei
+    findings = _run_legacy_nuclei(
+        target_url=target_url,
+        category=category,
+        severity=severity,
+        tags=tags,
+    )
+    return {
+        "tool": "nuclei",
+        "status": "success",
+        "scan_id": run_id,
+        "target_url": str(target_url or "").strip(),
+        "total_findings": len(findings),
+        "findings": findings,
+    }
+
+
 __all__ = [
     "STANDALONE_DIR",
     "STANDALONE_TOOL_SPECS",
@@ -101,4 +141,5 @@ __all__ = [
     "detect_waf_presence",
     "verify_origin_ip",
     "run_standalone_origin_recon",
+    "run_standalone_nuclei_task",
 ]
