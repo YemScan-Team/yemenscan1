@@ -34,6 +34,12 @@ from core.standalone_tools.naabu_standalone import (
     run_standalone_naabu,
     validate_and_normalize_ports,
 )
+from core.standalone_tools.httpx_standalone import (
+    normalize_httpx_targets,
+    normalize_web_url,
+    parse_httpx_output,
+    run_standalone_httpx,
+)
 
 __all__ = [
     "STANDALONE_DIR",
@@ -57,4 +63,8 @@ __all__ = [
     "validate_and_normalize_ports",
     "parse_naabu_output",
     "run_standalone_naabu",
+    "normalize_httpx_targets",
+    "normalize_web_url",
+    "parse_httpx_output",
+    "run_standalone_httpx",
 ]
