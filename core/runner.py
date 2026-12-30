@@ -5,7 +5,6 @@ import time
 import subprocess
 import shutil
 import threading
-import time
 import uuid
 import atexit
 from collections import OrderedDict
@@ -1084,24 +1083,55 @@ def run_docker_tool(
                 if not matched_extra:
                     translated = translated.replace(container_mount, volume_dir)
                 local_args.append(translated)
-            ok_loc, out_loc = run_local_tool(
-                [local_bin] + local_args,
-                cwd=volume_dir,
-                timeout=timeout,
-                scan_id=scan_id,
-                combine_stderr_on_success=combine_stderr_on_success,
-            )
+            local_started = time.monotonic()
+            local_meta: Dict[str, Any] = {}
+            local_kwargs: Dict[str, Any] = {
+                "cwd": volume_dir,
+                "timeout": timeout,
+                "scan_id": scan_id,
+                "exec_meta": local_meta,
+            }
+            if combine_stderr_on_success:
+                local_kwargs["combine_stderr_on_success"] = True
+            try:
+                ok_loc, out_loc = run_local_tool(
+                    [local_bin] + local_args,
+                    **local_kwargs,
+                )
+            except TypeError:
+                fallback_kwargs: Dict[str, Any] = {
+                    "cwd": volume_dir,
+                    "timeout": timeout,
+                    "scan_id": scan_id,
+                }
+                if combine_stderr_on_success:
+                    try:
+                        ok_loc, out_loc = run_local_tool(
+                            [local_bin] + local_args,
+                            combine_stderr_on_success=True,
+                            **fallback_kwargs,
+                        )
+                    except TypeError:
+                        ok_loc, out_loc = run_local_tool(
+                            [local_bin] + local_args,
+                            **fallback_kwargs,
+                        )
+                else:
+                    ok_loc, out_loc = run_local_tool(
+                        [local_bin] + local_args,
+                        **fallback_kwargs,
+                    )
             _record_last_docker_execution(
                 invocation_id,
                 {
                     "image": image,
                     "scan_id": scan_id,
-                    "timed_out": (not ok_loc and "timed out after" in (out_loc or "").lower()),
+                    "timed_out": bool(local_meta.get("timed_out")) or (not ok_loc and "timed out after" in (out_loc or "").lower()),
                     "cancelled": False,
                     "partial": False,
-                    "return_code": 0 if ok_loc else None,
-                    "stderr": "" if ok_loc else (out_loc or ""),
-                    "elapsed_seconds": None,
+                    "return_code": local_meta.get("return_code", 0 if ok_loc else None),
+                    "stderr": local_meta.get("stderr", "" if ok_loc else (out_loc or "")),
+                    "elapsed_seconds": local_meta.get("elapsed_seconds", round(time.monotonic() - local_started, 3)),
                     "timeout_seconds": timeout,
                 },
                 exec_meta=exec_meta,
@@ -1662,11 +1692,13 @@ def run_local_tool(
     timeout: int = 60,
     scan_id: Optional[str] = None,
     combine_stderr_on_success: bool = False,
+    exec_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Executes a local command line tool with working directory, timeout, and lifecycle cancellation/stall support."""
     check_active_lifecycle(scan_id)
 
     proc: Optional[subprocess.Popen] = None
+    started_at = time.monotonic()
     try:
         check_active_lifecycle(scan_id)
         proc = subprocess.Popen(
@@ -1697,6 +1729,15 @@ def run_local_tool(
         else:
             stdout, stderr = proc.communicate(timeout=effective_timeout)
 
+        elapsed_s = round(time.monotonic() - started_at, 3)
+        if exec_meta is not None:
+            exec_meta.update({
+                "stderr": stderr or "",
+                "return_code": proc.returncode,
+                "elapsed_seconds": elapsed_s,
+                "timed_out": False,
+            })
+
         check_active_lifecycle(scan_id)
 
         if proc.returncode == 0:
@@ -1710,7 +1751,15 @@ def run_local_tool(
             if not err_msg:
                 err_msg = (stdout or "").strip()
             return False, f"Process returned code {proc.returncode}: {err_msg}"
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as te:
+        elapsed_s = round(time.monotonic() - started_at, 3)
+        if exec_meta is not None:
+            exec_meta.update({
+                "stderr": getattr(te, "stderr", "") or "",
+                "return_code": None,
+                "elapsed_seconds": elapsed_s,
+                "timed_out": True,
+            })
         if proc:
             proc.kill()
         return False, f"Execution timed out after {timeout} seconds"

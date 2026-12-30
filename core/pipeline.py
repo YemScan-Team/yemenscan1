@@ -278,6 +278,68 @@ def _try_resume_kiterunner_stage(
         return False, False, [], None
 
 
+def _extract_api_endpoint_keys(endpoints: Any) -> Set[Tuple[str, str]]:
+    """Returns canonical (METHOD, url) keys for comparing Kiterunner endpoint discoveries."""
+    keys: Set[Tuple[str, str]] = set()
+    if not isinstance(endpoints, list):
+        return keys
+    for item in endpoints:
+        if isinstance(item, dict):
+            url = str(item.get("url") or item.get("endpoint") or item.get("path") or "").strip()
+            method = str(item.get("method") or "GET").strip().upper()
+            if url:
+                keys.add((method, url))
+        elif isinstance(item, str):
+            s = item.strip()
+            if s:
+                keys.add(("GET", s))
+    return keys
+
+
+def _is_stage_checkpoint_complete(
+    session_dir: str,
+    scan_id: str,
+    stage: str,
+    meta_filename: str,
+    data_filename: str,
+    *,
+    require_evidence_complete: bool = False,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Validates whether a stage has complete, manifest-consistent checkpoint artifacts on disk.
+    Returns `(is_complete, source_attempt_id)`.
+    """
+    meta_path = os.path.join(session_dir, meta_filename)
+    data_path = os.path.join(session_dir, data_filename)
+    if not (os.path.isfile(meta_path) and os.path.isfile(data_path)):
+        return False, None
+    try:
+        from core.scan_lifecycle import ExecutionManifestStore
+        cp_map = ExecutionManifestStore.load(session_dir, scan_id=scan_id).get("checkpoints") or {}
+        if stage in cp_map:
+            cp_valid, _ = ExecutionManifestStore.validate_stage_checkpoint(
+                session_dir, stage, [meta_filename, data_filename]
+            )
+            if not cp_valid:
+                return False, None
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            meta = json.load(mf)
+        if not isinstance(meta, dict):
+            return False, None
+        if str(meta.get("status") or "").strip().lower() not in ("completed", "success"):
+            return False, None
+        if require_evidence_complete and meta.get("execution_evidence_complete", True) is not True:
+            return False, None
+        with open(data_path, "r", encoding="utf-8") as df:
+            data_obj = json.load(df)
+        if not isinstance(data_obj, list):
+            return False, None
+        src_att = meta.get("attempt_id") or (cp_map.get(stage) or {}).get("attempt_id")
+        return True, (str(src_att) if src_att else None)
+    except Exception:
+        return False, None
+
+
 def _guard_stage_boundary(
     scan_id: str,
     lease_manager: Optional[Any],
@@ -579,6 +641,235 @@ def _build_terminal_reason_summary(
     return reason_code, summary, partial_reasons
 
 
+def _is_prior_naabu_spoofed_outage(
+    session_dir: str,
+    *,
+    is_lab: bool = False,
+    has_explicit_ports: bool = False,
+) -> bool:
+    """
+    Detects whether a prior run in `session_dir` suffered a TCP port-spoofing outage
+    (hundreds/thousands of open ports on a host paired with 0 live HTTP/HTTPS services),
+    including legacy pre-fix sessions already saved on disk.
+    """
+    if is_lab or has_explicit_ports or not session_dir or not os.path.isdir(session_dir):
+        return False
+
+    naabu_meta_path = os.path.join(session_dir, "naabu_metadata.json")
+    ports_path = os.path.join(session_dir, "ports.txt")
+    if not (os.path.isfile(naabu_meta_path) or os.path.isfile(ports_path)):
+        return False
+
+    active_urls_txt = os.path.join(session_dir, "active_urls.txt")
+    if os.path.isfile(active_urls_txt):
+        try:
+            with open(active_urls_txt, "r", encoding="utf-8", errors="replace") as auf:
+                if any(line.strip() for line in auf):
+                    return False
+        except Exception:
+            pass
+
+    if os.path.isfile(naabu_meta_path):
+        try:
+            with open(naabu_meta_path, "r", encoding="utf-8") as nmf:
+                nmeta = json.load(nmf)
+            if isinstance(nmeta, dict):
+                if str(nmeta.get("scanned_ports_mode") or "").strip() == "explicit-authorized-ports":
+                    return False
+                if bool(nmeta.get("port_spoofing_detected")):
+                    return True
+        except Exception:
+            pass
+
+    if os.path.isfile(ports_path):
+        try:
+            from core.stage1_discovery import get_naabu_spoofing_threshold, split_host_port_endpoint
+            thresh = get_naabu_spoofing_threshold()
+            counts_by_host: Dict[str, int] = {}
+            with open(ports_path, "r", encoding="utf-8", errors="replace") as pf:
+                for line in pf:
+                    sp = split_host_port_endpoint(line.strip())
+                    if sp is None:
+                        continue
+                    h_key = sp[0]
+                    counts_by_host[h_key] = counts_by_host.get(h_key, 0) + 1
+                    if counts_by_host[h_key] >= thresh:
+                        return True
+        except Exception:
+            pass
+
+    return False
+
+
+def _reconcile_spoofed_ports_with_httpx(
+    session_dir: str,
+    open_ports: List[str],
+    active_urls: List[str],
+    *,
+    is_lab: bool = False,
+    has_explicit_ports: bool = False,
+) -> Tuple[bool, List[str], bool, Dict[str, Any]]:
+    """
+    When Naabu detected per-host TCP port flooding/spoofing, reconciles `open_ports`
+    against Layer-7 HTTP/TLS evidence verified by HTTPX so only genuine responding
+    ports remain in `ports.txt` and `naabu_metadata.json`.
+    Returns `(was_spoofed, reconciled_ports, outage_failed, info)`.
+    """
+    from urllib.parse import urlsplit
+    from core.stage1_discovery import detect_and_filter_spoofed_ports, split_host_port_endpoint
+
+    meta_path = os.path.join(session_dir, "naabu_metadata.json")
+    nmeta: Optional[Dict[str, Any]] = None
+    if session_dir and os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as nmf:
+                loaded = json.load(nmf)
+            if isinstance(loaded, dict):
+                nmeta = loaded
+        except Exception:
+            nmeta = None
+
+    spoofed_host_keys: Set[str] = set()
+    unfiltered_count = len(open_ports or [])
+    if isinstance(nmeta, dict) and bool(nmeta.get("port_spoofing_detected")):
+        spoofed_host_keys = {
+            str(it.get("host") or "").strip().strip("[]").lower().rstrip(".")
+            for it in (nmeta.get("spoofed_hosts") or [])
+            if isinstance(it, dict) and it.get("host")
+        }
+        try:
+            unfiltered_count = int(nmeta.get("unfiltered_valid_count") or len(open_ports or []))
+        except (TypeError, ValueError):
+            unfiltered_count = len(open_ports or [])
+    elif (not is_lab) and (not has_explicit_ports) and open_ports:
+        _, det = detect_and_filter_spoofed_ports(
+            list(open_ports),
+            scanned_mode="top-1000",
+            scanned_ports_volume=1000,
+            is_lab=False,
+        )
+        if det.get("port_spoofing_detected"):
+            spoofed_host_keys = {
+                str(it.get("host") or "").strip().strip("[]").lower().rstrip(".")
+                for it in (det.get("spoofed_hosts") or [])
+                if isinstance(it, dict) and it.get("host")
+            }
+            unfiltered_count = int(det.get("unfiltered_valid_count") or len(open_ports))
+
+    if not spoofed_host_keys:
+        return False, list(open_ports or []), False, {}
+
+    verified_l7: Set[Tuple[str, int]] = set()
+    for u in (active_urls or []):
+        try:
+            parsed = urlsplit(str(u).strip())
+        except Exception:
+            continue
+        sch = (parsed.scheme or "").lower()
+        h = (parsed.hostname or "").strip("[]").lower().rstrip(".")
+        if h and sch in ("http", "https"):
+            p = parsed.port or (443 if sch == "https" else 80)
+            verified_l7.add((h, int(p)))
+
+    httpx_raw_candidates = [
+        os.path.join(session_dir, "httpx_raw.jsonl"),
+        os.path.join(session_dir, "raw_evidence", "httpx_raw.jsonl"),
+    ]
+    for hraw_path in httpx_raw_candidates:
+        if not (session_dir and os.path.isfile(hraw_path)):
+            continue
+        try:
+            with open(hraw_path, "r", encoding="utf-8", errors="replace") as hf:
+                for line in hf:
+                    s_line = line.strip()
+                    if not s_line:
+                        continue
+                    try:
+                        data = json.loads(s_line)
+                    except Exception:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    sc = data.get("status_code")
+                    if not (isinstance(sc, int) and sc > 0):
+                        continue
+                    raw_u = data.get("url")
+                    if raw_u:
+                        try:
+                            pu = urlsplit(str(raw_u).strip())
+                            sch = (pu.scheme or "").lower()
+                            h = (pu.hostname or "").strip("[]").lower().rstrip(".")
+                            if h and sch in ("http", "https"):
+                                p = pu.port or (443 if sch == "https" else 80)
+                                verified_l7.add((h, int(p)))
+                        except Exception:
+                            pass
+                    raw_inp = data.get("input")
+                    if raw_inp:
+                        sp_inp = split_host_port_endpoint(str(raw_inp))
+                        if sp_inp is not None:
+                            verified_l7.add(sp_inp)
+            break
+        except Exception:
+            pass
+
+    reconciled_ports: List[str] = []
+    seen_reconciled: Set[Tuple[str, int]] = set()
+    for ep in (open_ports or []):
+        sp = split_host_port_endpoint(ep)
+        if sp is None:
+            reconciled_ports.append(ep)
+            continue
+        h_key, p_num = sp
+        if h_key not in spoofed_host_keys or (h_key, p_num) in verified_l7:
+            if (h_key, p_num) not in seen_reconciled:
+                seen_reconciled.add((h_key, p_num))
+                reconciled_ports.append(ep)
+
+    if not reconciled_ports and verified_l7:
+        for h_key, p_num in sorted(verified_l7):
+            if h_key in spoofed_host_keys:
+                fmt_h = f"[{h_key}]" if ":" in h_key else h_key
+                reconciled_ports.append(f"{fmt_h}:{p_num}")
+
+    outage_failed = (len(active_urls or []) == 0 and len(reconciled_ports) == 0)
+
+    if session_dir and os.path.isdir(session_dir):
+        ports_path = os.path.join(session_dir, "ports.txt")
+        try:
+            with open(ports_path, "w", encoding="utf-8", newline="\n") as pf:
+                for ep in reconciled_ports:
+                    pf.write(f"{ep}\n")
+        except Exception:
+            pass
+
+        meta_out = dict(nmeta) if isinstance(nmeta, dict) else {"tool": "naabu", "engine": "naabu", "version": "v2.6.1"}
+        meta_out["port_spoofing_detected"] = True
+        meta_out["unfiltered_valid_count"] = unfiltered_count
+        meta_out["valid_count"] = len(reconciled_ports)
+        meta_out["open_endpoint_count"] = len(reconciled_ports)
+        meta_out["unique_port_count"] = len({
+            sp[1] for sp in (split_host_port_endpoint(p) for p in reconciled_ports) if sp is not None
+        })
+        meta_out["httpx_reconciled"] = True
+        if outage_failed:
+            meta_out["status"] = "failed"
+            meta_out["error_code"] = "network_port_spoofing_no_live_services"
+            meta_out["error"] = (
+                "تم رصد مصافحات TCP وهمية (Port Spoofing / اعتراض الشبكة) "
+                "دون أي خدمة حقيقية تستجيب لبروتوكول HTTP/HTTPS."
+            )
+        try:
+            atomic_write_json(meta_path, meta_out, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    return True, reconciled_ports, outage_failed, {
+        "unfiltered_count": unfiltered_count,
+        "spoofed_hosts_count": len(spoofed_host_keys),
+    }
+
+
 def run_full_pipeline(
     domain: str,
     scan_id: str,
@@ -621,6 +912,7 @@ def run_full_pipeline(
     slice_start_mono = time.monotonic()
     made_progress = False
     current_running_tool: Optional[str] = None
+    nuclei_resumed_checkpoint_att_id: Optional[str] = None
     att_id = getattr(attempt_context, "attempt_id", None)
     f_tok = getattr(attempt_context, "fencing_token", None)
     if attempt_context is not None or lease_manager is not None:
@@ -748,12 +1040,19 @@ def run_full_pipeline(
             }
             fin_timings["metadata_packaging_ms"] = round((time.perf_counter() - t_meta) * 1000.0, 2)
             meta_payload["terminal_reason"] = eff_terminal_reason
-            # Execution accounting: scoped strictly to this attempt; None clears any stale prior-attempt summary.
+            # Execution accounting: scoped strictly to this attempt; allow verified checkpoint reuse in-memory.
             try:
                 from core.db_service import build_nuclei_execution_summary
+                nuc_meta_for_summary = (meta_payload.get("tools") or {}).get("nuclei")
                 nuc_exec_summary = build_nuclei_execution_summary(
-                    (meta_payload.get("tools") or {}).get("nuclei"), att_id
+                    nuc_meta_for_summary, att_id
                 )
+                if nuc_exec_summary is None and nuclei_resumed_checkpoint_att_id:
+                    nuc_exec_summary = build_nuclei_execution_summary(
+                        nuc_meta_for_summary, nuclei_resumed_checkpoint_att_id
+                    )
+                    if isinstance(nuc_exec_summary, dict) and att_id:
+                        nuc_exec_summary["attempt_id"] = att_id
             except Exception:
                 nuc_exec_summary = None
             meta_payload["execution_finished"] = True
@@ -819,10 +1118,17 @@ def run_full_pipeline(
             if db_ingest_fn is not None and callable(db_ingest_fn):
                 db_ingest_fn(scan_id, domain)
 
+        _vuln_stage_done_states = ("success", "empty", "skipped", "not_applicable")
+        _phase3_vuln_scanners_complete = (
+            tool_statuses.get("wapiti") in _vuln_stage_done_states
+            and tool_statuses.get("nuclei") in _vuln_stage_done_states
+        )
         if final_status == "completed":
             norm_status = "completed"
         elif final_status == "blocked_no_targets":
             norm_status = "skipped"
+        elif final_status == "partial" and _phase3_vuln_scanners_complete:
+            norm_status = "completed"
         elif len(unified_vulns) > 0:
             norm_status = "partial"
         else:
@@ -874,15 +1180,22 @@ def run_full_pipeline(
             lease_manager.assert_healthy()
 
         if resume:
+            prior_st = get_status(scan_id) or {}
+            prior_ts = prior_st.get("tool_statuses") if isinstance(prior_st.get("tool_statuses"), dict) else {}
+            assessment_already_done = (
+                str(prior_ts.get("assessment") or "").strip().lower() in ("success", "completed")
+                or any(k in prior_ts for k in ("subfinder", "naabu", "httpx", "kiterunner", "wapiti", "nuclei"))
+            )
+            init_assessment_st = "success" if assessment_already_done else "running"
             print(f"[*] [Resume] Resuming scan for domain '{domain}' (session={scan_id}, profile={scan_profile})...\n", flush=True)
-            ui_stage_statuses["assessment"] = "running"
+            ui_stage_statuses["assessment"] = init_assessment_st
             update_status(
                 scan_id,
                 status="running",
                 stage="resuming",
-                tool="assessment",
+                tool="resuming" if assessment_already_done else "assessment",
                 progress=5,
-                tool_status={"assessment": "running"},
+                tool_status={"assessment": init_assessment_st},
                 log_message=f"▶️ استئناف فحص النطاق '{domain}' من نقطة التوقف مع فحص المخرجات المسبقة...",
                 **_status_kw(),
             )
@@ -1053,9 +1366,9 @@ def run_full_pipeline(
                 scan_id,
                 status="running",
                 stage="phase1_discovery",
-                tool="assessment",
+                tool="origin_recon",
                 progress=11,
-                tool_status={"assessment": "running"},
+                tool_status={"assessment": "success"},
                 log_message=f"رصد جدار الحماية (WAF/CDN) واستكشاف النطاقات المكشوفة للنطاق: {clean_domain}",
                 **_status_kw(),
             )
@@ -1085,7 +1398,7 @@ def run_full_pipeline(
                 scan_id,
                 status="running",
                 stage="phase1_discovery",
-                tool="assessment",
+                tool="origin_recon",
                 progress=11,
                 tool_status={"assessment": "success"},
                 stage_output_counts={"assessment": 1},
@@ -1126,12 +1439,39 @@ def run_full_pipeline(
             
         _guard_stage_boundary(scan_id, lease_manager, budget_plan, slice_start_mono, "phase1_discovery", "naabu", made_progress)
 
+        force_rerun_naabu_httpx = False
+        if resume and _is_prior_naabu_spoofed_outage(
+            session_dir,
+            is_lab=is_lab,
+            has_explicit_ports=bool(target_ports_str),
+        ):
+            force_rerun_naabu_httpx = True
+            print(
+                "[*] [Resume] Detected prior network port-spoofing outage (high TCP port flood with 0 live web services); "
+                "invalidating stale Naabu/HTTPX checkpoints and re-running discovery.",
+                flush=True,
+            )
+            try:
+                ExecutionManifestStore.invalidate_stage_checkpoints(
+                    session_dir, ["naabu", "httpx"], fencing_token=f_tok
+                )
+            except OwnershipLostError:
+                raise
+            except Exception:
+                pass
+            update_status(
+                scan_id,
+                progress=12,
+                log_message="إعادة فحص المنافذ وخدمات الويب: الفحص السابق تأثر بتزييف منافذ الشبكة (TCP Port Spoofing) مع غياب خدمات الويب.",
+                **_status_kw(),
+            )
+
         # 2. Naabu
         ports_file = os.path.join(session_dir, "ports.txt")
         naabu_meta = os.path.join(session_dir, "naabu_metadata.json")
         naabu_done = False
         open_ports: List[str] = []
-        if resume and os.path.exists(naabu_meta) and os.path.exists(ports_file):
+        if resume and (not force_rerun_naabu_httpx) and os.path.exists(naabu_meta) and os.path.exists(ports_file):
             try:
                 cp_valid = True
                 _cp_map = ExecutionManifestStore.load(session_dir, scan_id=scan_id).get("checkpoints") or {}
@@ -1221,7 +1561,7 @@ def run_full_pipeline(
         httpx_done = False
         active_urls: List[str] = []
         web_targets: List[str] = []
-        if resume and os.path.exists(httpx_meta) and os.path.exists(active_urls_txt):
+        if resume and (not force_rerun_naabu_httpx) and os.path.exists(httpx_meta) and os.path.exists(active_urls_txt):
             try:
                 cp_valid = True
                 _cp_map = ExecutionManifestStore.load(session_dir, scan_id=scan_id).get("checkpoints") or {}
@@ -1285,6 +1625,77 @@ def run_full_pipeline(
             
         if ok_http:
             phase_completed["phase2"] = True
+
+        was_spoofed, open_ports, spoofing_outage_failed, spoof_info = _reconcile_spoofed_ports_with_httpx(
+            session_dir,
+            open_ports,
+            active_urls,
+            is_lab=is_lab,
+            has_explicit_ports=bool(target_ports_str),
+        )
+        if spoofing_outage_failed:
+            print(
+                f"[!] [Port-Spoofing Guard] All {spoof_info.get('unfiltered_count', 0)} TCP port(s) on {domain} were "
+                "unverified middlebox/network SYN-ACK responses with 0 live HTTP/HTTPS services. Failing cleanly for safe resume.",
+                flush=True,
+            )
+            try:
+                ExecutionManifestStore.invalidate_stage_checkpoints(
+                    session_dir, ["naabu", "httpx"], fencing_token=f_tok
+                )
+            except OwnershipLostError:
+                raise
+            except Exception:
+                pass
+            tool_statuses["naabu"] = "failed"
+            tool_statuses["httpx"] = "empty"
+            ui_stage_statuses["scope"] = "skipped"
+            tool_statuses["kiterunner"] = "skipped"
+            tool_statuses["wapiti"] = "skipped"
+            tool_statuses["nuclei"] = "skipped"
+            msg = (
+                f"تعذّر استكمال الفحص بسبب خلل في الشبكة أو اعتراض البوابة الوسيطة (TCP Port Spoofing): "
+                f"استجابت {spoof_info.get('unfiltered_count', 0)} منافذ بمصافحة TCP وهمية دون أي خدمة ويب حقيقية (HTTP/HTTPS). "
+                "تم استبعاد المنافذ الوهمية؛ يرجى التحقق من استقرار الإنترنت ثم الضغط على استئناف الفحص (Resume)."
+            )
+            update_status(
+                scan_id,
+                progress=32,
+                tool_status={**ui_stage_statuses, **tool_statuses},
+                stage_output_counts={"naabu": 0, "httpx": 0},
+                stats_update={"open_ports_count": 0, "live_urls_count": 0},
+                **_status_kw(),
+            )
+            return _publish_terminal_outcome(
+                "failed",
+                True,
+                msg,
+                [],
+                [],
+                extra_fields={"terminal_reason": "network_port_spoofing_detected"},
+                error_text=msg,
+            )
+        elif was_spoofed:
+            tool_statuses["naabu"] = "success" if open_ports else "empty"
+            update_status(
+                scan_id,
+                tool_status={"naabu": tool_statuses["naabu"]},
+                stage_output_counts={"naabu": len(open_ports)},
+                stats_update={"open_ports_count": len(open_ports)},
+                log_message=(
+                    f"تم تنقية المنافذ المفتوحة بعد التحقق البروتوكولي (HTTPX): اعتماد {len(open_ports)} منفذ حقيقي "
+                    f"من أصل {spoof_info.get('unfiltered_count', 0)} استجابة TCP."
+                ),
+                **_status_kw(),
+            )
+            _record_checkpoint_safe(
+                session_dir,
+                "naabu",
+                attempt_context,
+                tool_statuses["naabu"],
+                ["naabu_metadata.json", "ports.txt"],
+                {"count": len(open_ports)},
+            )
 
         # ── Pipeline Zero-Target Guard ────────────────────────────────
         # If no open ports and no live web services were discovered on the target
@@ -1359,10 +1770,14 @@ def run_full_pipeline(
         kiterunner_meta = os.path.join(session_dir, "kiterunner_metadata.json")
         kiterunner_done = False
         api_endpoints: List[Dict[str, Any]] = []
+        kiterunner_discovered_new_endpoints = False
 
         if in_scope_urls:
             _guard_stage_boundary(scan_id, lease_manager, budget_plan, slice_start_mono, "phase2_web_probing", "kiterunner", made_progress)
 
+            wapiti_cp_complete = False
+            nuclei_cp_complete = False
+            prior_kr_endpoint_keys: Set[Tuple[str, str]] = set()
             if resume:
                 cp_kr_ok = True
                 _cp_map = ExecutionManifestStore.load(session_dir, scan_id=scan_id).get("checkpoints") or {}
@@ -1370,24 +1785,31 @@ def run_full_pipeline(
                     cp_kr_ok, _ = ExecutionManifestStore.validate_stage_checkpoint(
                         session_dir, "kiterunner", ["kiterunner_metadata.json", "api_endpoints.json"]
                     )
-                phase3_already_started = os.path.isfile(
+                nuclei_batch_cp_exists = os.path.isfile(
                     os.path.join(session_dir, "nuclei_batch_checkpoints", "index.json")
                 )
-                if not phase3_already_started and "wapiti" in _cp_map:
-                    phase3_already_started, _ = ExecutionManifestStore.validate_stage_checkpoint(
-                        session_dir, "wapiti", ["wapiti_metadata.json", "wapiti_findings.json"]
-                    )
-                if not phase3_already_started:
-                    _wap_meta_p = os.path.join(session_dir, "wapiti_metadata.json")
-                    _wap_find_p = os.path.join(session_dir, "wapiti_findings.json")
-                    if os.path.isfile(_wap_meta_p) and os.path.isfile(_wap_find_p):
-                        try:
-                            with open(_wap_meta_p, "r", encoding="utf-8") as _wmf:
-                                _wm_st = str((json.load(_wmf) or {}).get("status") or "").strip().lower()
-                            if _wm_st in ("completed", "success"):
-                                phase3_already_started = True
-                        except Exception:
-                            pass
+                wapiti_cp_complete, _ = _is_stage_checkpoint_complete(
+                    session_dir, scan_id, "wapiti", "wapiti_metadata.json", "wapiti_findings.json"
+                )
+                nuclei_cp_complete, _ = _is_stage_checkpoint_complete(
+                    session_dir,
+                    scan_id,
+                    "nuclei",
+                    "nuclei_metadata.json",
+                    "nuclei_findings.json",
+                    require_evidence_complete=True,
+                )
+                wapiti_origins_dir = os.path.join(session_dir, "wapiti_origins")
+                wapiti_origin_cp_exists = (
+                    os.path.isdir(wapiti_origins_dir)
+                    and any(fn.startswith("origin_") and fn.endswith(".json") for fn in os.listdir(wapiti_origins_dir))
+                )
+                # Preserve honest partial Kiterunner while Phase 3 is in progress so batch checkpoints stay stable;
+                # allow retry once Phase 3 is completely finished with no active batch checkpoints.
+                phase3_already_started = (
+                    (nuclei_batch_cp_exists or wapiti_cp_complete or wapiti_origin_cp_exists)
+                    and not nuclei_cp_complete
+                )
                 if cp_kr_ok:
                     resumed_done, resumed_ok, resumed_eps, resumed_st = _try_resume_kiterunner_stage(
                         session_dir,
@@ -1404,6 +1826,12 @@ def run_full_pipeline(
                             tool_statuses["kiterunner"] = resumed_st
 
             if not kiterunner_done:
+                if resume and (wapiti_cp_complete or nuclei_cp_complete) and os.path.isfile(api_endpoints_json):
+                    try:
+                        with open(api_endpoints_json, "r", encoding="utf-8") as _pkf:
+                            prior_kr_endpoint_keys = _extract_api_endpoint_keys(json.load(_pkf))
+                    except Exception:
+                        prior_kr_endpoint_keys = set()
                 update_status(
                     scan_id,
                     stage="phase2_web_probing",
@@ -1415,6 +1843,20 @@ def run_full_pipeline(
                 current_running_tool = "kiterunner"
                 ok_api, api_endpoints = run_kiterunner_or_api_probing(in_scope_urls, session_dir, scan_id)
                 made_progress = True
+                if resume and (wapiti_cp_complete or nuclei_cp_complete):
+                    new_kr_endpoint_keys = _extract_api_endpoint_keys(api_endpoints)
+                    added_kr_keys = new_kr_endpoint_keys - prior_kr_endpoint_keys
+                    if added_kr_keys:
+                        kiterunner_discovered_new_endpoints = True
+                        print(
+                            f"[*] [Resume] Kiterunner discovered {len(added_kr_keys)} new API endpoint(s); Phase 3 will re-run to cover them.",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            "[+] [Resume] Kiterunner discovered no new API endpoints; completed Phase 3 checkpoints can be safely reused.",
+                            flush=True,
+                        )
                 kr_meta_status = None
                 if os.path.exists(kiterunner_meta):
                     try:
@@ -1492,11 +1934,12 @@ def run_full_pipeline(
         dast_targets = in_scope_urls if in_scope_urls else []
         ok_wap = True
 
+        wapiti_resume_allowed = bool(resume and not kiterunner_discovered_new_endpoints)
         if dast_targets:
             if is_scan_cancelled(scan_id):
                 raise ScanCancelledException(f"Scan {scan_id} was cancelled.")
 
-            if resume and os.path.exists(wapiti_meta_file) and os.path.exists(wapiti_findings_file):
+            if wapiti_resume_allowed and os.path.exists(wapiti_meta_file) and os.path.exists(wapiti_findings_file):
                 try:
                     cp_wap_ok = True
                     _cp_map = ExecutionManifestStore.load(session_dir, scan_id=scan_id).get("checkpoints") or {}
@@ -1537,7 +1980,7 @@ def run_full_pipeline(
                         **_status_kw(),
                     )
                     current_running_tool = "wapiti"
-                    ok_wap, wapiti_findings = _invoke_tool_with_profile(run_wapiti_dast, session_dir, scan_id, dast_targets, profile=scan_profile, resume=resume)
+                    ok_wap, wapiti_findings = _invoke_tool_with_profile(run_wapiti_dast, session_dir, scan_id, dast_targets, profile=scan_profile, resume=wapiti_resume_allowed)
                     made_progress = True
                     w_meta_status = None
                     if os.path.exists(wapiti_meta_file):
@@ -1597,32 +2040,20 @@ def run_full_pipeline(
             )
 
         # 3. Nuclei — فحص CVEs وDAST الشامل على الأصول الداخلية ومدخلات Unified DAST Input Inventory
-        all_targets = _invoke_tool_with_profile(
-            prepare_nuclei_targets,
-            session_dir,
-            preserve_batch_checkpoints=bool(resume),
-        )
-        if in_scope_urls and all_targets:
-            in_scope_origins = {normalize_origin_value(u) for u in in_scope_urls if u}
-            in_scope_origins.discard(None)
-            filtered_targets = [t for t in all_targets if normalize_origin_value(t) in in_scope_origins or any(t.startswith(o) or o.startswith(t) for o in in_scope_origins)]
-            if filtered_targets:
-                all_targets = filtered_targets
-                nuclei_txt = os.path.join(session_dir, "nuclei_targets.txt")
-                with open(nuclei_txt, "w", encoding="utf-8") as fh:
-                    for t in all_targets:
-                        fh.write(f"{t}\n")
-
         nuclei_findings_file = os.path.join(session_dir, "nuclei_findings.json")
         nuclei_meta_file = os.path.join(session_dir, "nuclei_metadata.json")
+        nuclei_resume_allowed = bool(resume and not kiterunner_discovered_new_endpoints)
         nuclei_done = False
         nuclei_findings: List[Dict[str, Any]] = []
         ok_nuc = True
+        all_targets: List[str] = []
 
-        if in_scope_urls and all_targets:
+        if in_scope_urls:
             _guard_stage_boundary(scan_id, lease_manager, budget_plan, slice_start_mono, "phase3_vulnerabilities", "nuclei", made_progress)
 
-            if resume and os.path.exists(nuclei_meta_file) and os.path.exists(nuclei_findings_file):
+            # Check verified completed Nuclei checkpoint BEFORE calling prepare_nuclei_targets,
+            # because prepare_nuclei_targets cleans nuclei_metadata.json and nuclei_findings.json.
+            if nuclei_resume_allowed and os.path.exists(nuclei_meta_file) and os.path.exists(nuclei_findings_file):
                 try:
                     cp_nuc_ok = True
                     _cp_map = ExecutionManifestStore.load(session_dir, scan_id=scan_id).get("checkpoints") or {}
@@ -1634,85 +2065,118 @@ def run_full_pipeline(
                         nmeta = json.load(nmf)
                     if (
                         cp_nuc_ok
+                        and isinstance(nmeta, dict)
                         and nmeta.get("status") in ("completed", "success")
                         and nmeta.get("execution_evidence_complete", True) is True
                     ):
                         with open(nuclei_findings_file, "r", encoding="utf-8") as nff:
-                            nuclei_findings = json.load(nff)
-                        nuclei_done = True
-                        ok_nuc = True
-                        tool_statuses["nuclei"] = "success" if nuclei_findings else "empty"
-                        print(f"[+] [Resume] Skipped Nuclei: loaded {len(nuclei_findings)} prior finding(s).", flush=True)
-                        update_status(
-                            scan_id,
-                            progress=94,
-                            tool_status={"nuclei": tool_statuses["nuclei"]},
-                            stage_output_counts={"nuclei": len(nuclei_findings)},
-                            stats_update={"nuclei_preliminary_findings_count": len(nuclei_findings)},
-                            log_message=f"استرجاع نتائج Nuclei المسبقة ({len(nuclei_findings)} ثغرة مكتشفة).",
-                            **_status_kw(),
-                        )
+                            loaded_nuc = json.load(nff)
+                        if isinstance(loaded_nuc, list):
+                            nuclei_findings = loaded_nuc
+                            nuclei_done = True
+                            ok_nuc = True
+                            all_targets = list(in_scope_urls)
+                            tool_statuses["nuclei"] = "success" if nuclei_findings else "empty"
+                            _src_att = nmeta.get("attempt_id") or (_cp_map.get("nuclei") or {}).get("attempt_id")
+                            nuclei_resumed_checkpoint_att_id = str(_src_att) if _src_att else None
+                            print(f"[+] [Resume] Skipped Nuclei: loaded {len(nuclei_findings)} prior finding(s).", flush=True)
+                            update_status(
+                                scan_id,
+                                progress=94,
+                                tool_status={"nuclei": tool_statuses["nuclei"]},
+                                stage_output_counts={"nuclei": len(nuclei_findings)},
+                                stats_update={"nuclei_preliminary_findings_count": len(nuclei_findings)},
+                                log_message=f"استرجاع نتائج Nuclei المسبقة ({len(nuclei_findings)} ثغرة مكتشفة).",
+                                **_status_kw(),
+                            )
                 except Exception as ex:
                     print(f"[-] [Resume] Could not read prior Nuclei results ({ex}); re-running tool.", flush=True)
                     nuclei_done = False
 
             if not nuclei_done:
-                use_comp_nuclei = (
-                    os.getenv("YEMENSCAN_USE_COMPREHENSIVE_NUCLEI_PLANNER", "true")
-                    .strip()
-                    .lower()
-                    not in ("0", "false", "no", "off")
-                )
-                update_status(
-                    scan_id,
-                    stage="phase3_vulnerabilities",
-                    tool="nuclei",
-                    progress=63,
-                    tool_status={"nuclei": "running"},
-                    **_status_kw(),
-                )
-                current_running_tool = "nuclei"
-                ok_nuc, nuclei_findings = _invoke_tool_with_profile(
-                    run_nuclei,
+                all_targets = _invoke_tool_with_profile(
+                    prepare_nuclei_targets,
                     session_dir,
-                    scan_id,
-                    scan_profile=scan_profile,
-                    use_comprehensive_planner=use_comp_nuclei,
-                    resume=resume,
+                    preserve_batch_checkpoints=bool(nuclei_resume_allowed),
                 )
-                made_progress = True
-                if ok_nuc:
-                    tool_statuses["nuclei"] = "success" if nuclei_findings else "empty"
-                    _record_checkpoint_safe(
-                        session_dir, "nuclei", attempt_context, tool_statuses["nuclei"],
-                        ["nuclei_metadata.json", "nuclei_findings.json"],
-                        {"count": len(nuclei_findings)},
+                if all_targets:
+                    in_scope_origins = {normalize_origin_value(u) for u in in_scope_urls if u}
+                    in_scope_origins.discard(None)
+                    filtered_targets = [t for t in all_targets if normalize_origin_value(t) in in_scope_origins or any(t.startswith(o) or o.startswith(t) for o in in_scope_origins)]
+                    if filtered_targets:
+                        all_targets = filtered_targets
+                        nuclei_txt = os.path.join(session_dir, "nuclei_targets.txt")
+                        with open(nuclei_txt, "w", encoding="utf-8") as fh:
+                            for t in all_targets:
+                                fh.write(f"{t}\n")
+
+                if all_targets:
+                    use_comp_nuclei = (
+                        os.getenv("YEMENSCAN_USE_COMPREHENSIVE_NUCLEI_PLANNER", "true")
+                        .strip()
+                        .lower()
+                        not in ("0", "false", "no", "off")
+                    )
+                    update_status(
+                        scan_id,
+                        stage="phase3_vulnerabilities",
+                        tool="nuclei",
+                        progress=63,
+                        tool_status={"nuclei": "running"},
+                        **_status_kw(),
+                    )
+                    current_running_tool = "nuclei"
+                    ok_nuc, nuclei_findings = _invoke_tool_with_profile(
+                        run_nuclei,
+                        session_dir,
+                        scan_id,
+                        scan_profile=scan_profile,
+                        use_comprehensive_planner=use_comp_nuclei,
+                        resume=nuclei_resume_allowed,
+                    )
+                    made_progress = True
+                    if ok_nuc:
+                        tool_statuses["nuclei"] = "success" if nuclei_findings else "empty"
+                        _record_checkpoint_safe(
+                            session_dir, "nuclei", attempt_context, tool_statuses["nuclei"],
+                            ["nuclei_metadata.json", "nuclei_findings.json"],
+                            {"count": len(nuclei_findings)},
+                        )
+                    else:
+                        nuc_status_token = "failed"
+                        if os.path.exists(nuclei_meta_file):
+                            try:
+                                with open(nuclei_meta_file, "r", encoding="utf-8") as nmf:
+                                    nmeta = json.load(nmf)
+                                mstat = str(nmeta.get("status") or "").strip().lower()
+                                if mstat in ("blocked_pre_execution", "blocked_no_eligible_templates", "blocked"):
+                                    nuc_status_token = "blocked"
+                                elif mstat == "partial_success":
+                                    nuc_status_token = "partial"
+                                elif mstat == "timed_out":
+                                    nuc_status_token = "timed_out"
+                            except Exception:
+                                pass
+                        tool_statuses["nuclei"] = nuc_status_token
+                    current_running_tool = None
+                    update_status(
+                        scan_id,
+                        progress=94,
+                        tool_status={"nuclei": tool_statuses["nuclei"]},
+                        stage_output_counts={"nuclei": len(nuclei_findings)},
+                        stats_update={"nuclei_preliminary_findings_count": len(nuclei_findings)},
+                        **_status_kw(),
                     )
                 else:
-                    nuc_status_token = "failed"
-                    if os.path.exists(nuclei_meta_file):
-                        try:
-                            with open(nuclei_meta_file, "r", encoding="utf-8") as nmf:
-                                nmeta = json.load(nmf)
-                            mstat = str(nmeta.get("status") or "").strip().lower()
-                            if mstat in ("blocked_pre_execution", "blocked_no_eligible_templates", "blocked"):
-                                nuc_status_token = "blocked"
-                            elif mstat == "partial_success":
-                                nuc_status_token = "partial"
-                            elif mstat == "timed_out":
-                                nuc_status_token = "timed_out"
-                        except Exception:
-                            pass
-                    tool_statuses["nuclei"] = nuc_status_token
-                current_running_tool = None
-                update_status(
-                    scan_id,
-                    progress=94,
-                    tool_status={"nuclei": tool_statuses["nuclei"]},
-                    stage_output_counts={"nuclei": len(nuclei_findings)},
-                    stats_update={"nuclei_preliminary_findings_count": len(nuclei_findings)},
-                    **_status_kw(),
-                )
+                    tool_statuses["nuclei"] = "skipped"
+                    ok_nuc = True
+                    update_status(
+                        scan_id,
+                        progress=94,
+                        tool_status={"nuclei": "skipped"},
+                        stage_output_counts={"nuclei": 0},
+                        **_status_kw(),
+                    )
         else:
             tool_statuses["nuclei"] = "skipped"
             ok_nuc = True
